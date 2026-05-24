@@ -1,0 +1,152 @@
+git-stack(1)
+============
+
+NAME
+----
+git-stack - Manage stacked branches
+
+
+SYNOPSIS
+--------
+[verse]
+'git stack' <subcommand> [<options>]
+
+
+DESCRIPTION
+-----------
+
+Manage stacks of dependent local branches. A "stack" is an ordered chain
+of branches in which each branch has a recorded parent branch and tracks
+the parent's tip at the moment the child was last seated.
+
+Stack metadata lives entirely inside Git's normal machinery:
+
+`stack.trunk`::
+	Local config string naming the trunk branch (e.g.
+	`refs/heads/main`).
+
+`branch.<branch>.stackParent`::
+	Local config string recording the parent branch's name. Names are
+	insensitive to history rewrites.
+
+`refs/stack/<branch>`::
+	Regular ref recording the parent's tip at the moment `<branch>`
+	was last seated. The commit value of this ref is what
+	`git rebase --update-refs` carries through rebases (see
+	`rebase.updateRefsInclude` in linkgit:git-rebase[1]).
+
+This division — the parent's *name* in config, the parent's *commit* in
+the refs namespace — is what lets stack relationships maintain themselves
+through arbitrary rebases without bookkeeping by `git stack` itself.
+
+Network operations (publish to a forge, drive a server-side merge train,
+reconstruct a stack from a server-side store) are explicitly out of scope
+for `git stack`. They are expected to be provided by an external tool
+that drives `git stack` for local mutations and uses plain `git fetch` /
+`git push` for the wire.
+
+
+COMMANDS
+--------
+'init'::
+	Declare the stack's trunk branch and enable stack-aware rebase
+	for this repository.
+
+'track'::
+	Record `<branch>`'s parent branch.
+
+'untrack'::
+	Forget `<branch>`'s parent.
+
+'parent'::
+	Print `<branch>`'s recorded parent.
+
+'children'::
+	List the branches that record `<branch>` as their parent.
+
+'create'::
+	Create a new branch on top of the current one and record the
+	relationship.
+
+'modify'::
+	Amend the current branch (or add a commit) and replay
+	descendants.
+
+'squash'::
+	Collapse the current branch's commits into one, replay
+	descendants.
+
+'fold'::
+	Merge the current branch into its parent, reseat descendants.
+
+'split'::
+	Cut history or working tree into multiple chained branches.
+
+'absorb'::
+	Route staged hunks to the nearest stack ancestor that last
+	touched them.
+
+'move'::
+	Move the current branch (and, by default, its descendants) onto a
+	new parent.
+
+'reorder'::
+	Rewrite the order of branches in the current stack.
+
+'restack'::
+	Replay every branch in the stack onto its current parent.
+
+'delete'::
+	Delete a branch, reseating its descendants onto its parent.
+
+'pop'::
+	Drop the current branch, keeping the working tree.
+
+'rename'::
+	Rename the current branch and update every referrer.
+
+'prune-merged'::
+	Delete branches that are ancestors of a given ref (defaults to
+	the trunk).
+
+'continue'::
+	Resume a paused stack operation after conflicts.
+
+'abort'::
+	Cancel a paused stack operation.
+
+'undo'::
+	Roll back the last stack mutation by walking the reflog.
+
+'freeze' / 'unfreeze'::
+	Mark a branch immutable / mutable to stack-rewriting
+	subcommands.
+
+'checkout', 'up', 'down', 'top', 'bottom'::
+	Move HEAD along the structure.
+
+
+CONFIGURATION
+-------------
+
+Configuration variables introduced and consumed by `git stack` are
+documented at the commit that introduces each variable. The variables in
+this category are:
+
+* `stack.trunk` — written by `git stack init`.
+* `rebase.updateRefsInclude` — Git core config; written by
+  `git stack init` to teach `git rebase --update-refs` about the
+  `refs/stack/` namespace.
+* `branch.<name>.stackParent` — written by `git stack track`.
+* `stack.frozen.<name>` — written by `git stack freeze` /
+  `git stack unfreeze`.
+
+
+SEE ALSO
+--------
+linkgit:git-rebase[1], linkgit:git-config[1]
+
+
+GIT
+---
+Part of the linkgit:git[1] suite
