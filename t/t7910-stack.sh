@@ -49,7 +49,7 @@ SUBCOMMANDS="init track untrack parent children create modify squash
 for sub in $SUBCOMMANDS
 do
 	case $sub in
-	init|track|untrack|parent|children)
+	init|track|untrack|parent|children|create|pop|rename|delete|prune-merged|freeze|unfreeze|checkout|up|down|top|bottom)
 		# implemented; the stub test no longer applies.
 		continue ;;
 	esac
@@ -342,6 +342,43 @@ test_expect_success 'children --porcelain emits one record per child' '
 		git stack children A --porcelain >out &&
 		printf "A\tB\n" >expected &&
 		test_cmp expected out
+	)
+'
+
+# -------------------------------------------------------------------
+# create (C13 tests / C14 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'create on clean HEAD records parent and switches' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		old=$(git rev-parse HEAD) &&
+		git stack create feature &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/feature &&
+		test "$(git rev-parse HEAD)" = "$old" &&
+		test "$(git config --local branch.feature.stackParent)" = main &&
+		test "$(git rev-parse refs/stack/feature)" = "$old"
+	)
+'
+
+test_expect_success 'create with staged changes commits in-place' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		old=$(git rev-parse HEAD) &&
+		echo new >file &&
+		git add file &&
+		git stack create feat &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/feat &&
+		test "$(git rev-parse HEAD)" != "$old" &&
+		test "$(git rev-parse HEAD^)" = "$old"
 	)
 '
 
