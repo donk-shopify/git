@@ -37,6 +37,15 @@ void log_write_email_headers(struct rev_info *opt, struct commit *commit,
 void load_ref_decorations(struct decoration_filter *filter, int flags);
 void load_branch_decorations(void);
 
+/*
+ * Returns non-zero when REFNAME is in a namespace that
+ * `git rebase --update-refs` should be willing to update during a
+ * rebase: `refs/heads/` always, plus any prefix configured via
+ * `rebase.updateRefsInclude`. Callers must invoke
+ * `load_branch_decorations()` first so the config has been read.
+ */
+int branch_decoration_is_update_ref_target(const char *refname);
+
 void fmt_output_commit(struct strbuf *, struct commit *, struct rev_info *);
 void fmt_output_subject(struct strbuf *, const char *subject, struct rev_info *);
 void fmt_output_email_subject(struct strbuf *, struct rev_info *);
