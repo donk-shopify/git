@@ -136,7 +136,8 @@ test_expect_success 'after move --only a follow-up restack replays only descenda
 		git switch A &&
 		B_old_tip=$(git rev-parse refs/heads/B) &&
 		git stack move --to X --only &&
-		git switch B &&
+		# Restack runs from the moved branch (A). It replays each
+		# descendant chain onto A. B is the only direct child.
 		old_B=$(git rev-parse refs/heads/B) &&
 		git stack restack &&
 		# B was replayed onto the new A.

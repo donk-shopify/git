@@ -1999,13 +1999,21 @@ STACK_STUB(stack_absorb, "absorb")
 /* C34: move (default carries descendants)                             */
 /* ------------------------------------------------------------------ */
 
+struct move_child_snapshot {
+	char *name;			/* xstrdup */
+	struct object_id stack_oid;	/* refs/stack/<name> pre-move */
+};
+
 static int stack_move(int argc, const char **argv, const char *prefix,
 		      struct repository *repo)
 {
 	const char *to = NULL;
+	int only = 0;
 	struct option opts[] = {
 		OPT_STRING(0, "to", &to, N_("branch"),
 			   N_("new stack parent for the moved branch")),
+		OPT_BOOL(0, "only", &only,
+			 N_("move only the named branch; do not carry descendants")),
 		OPT_END(),
 	};
 	const char * const usage[] = {
@@ -2021,12 +2029,14 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 	struct strbuf err = STRBUF_INIT;
 	struct object_id branch_base, branch_tip, to_tip, to_stack_oid;
 	struct commit *to_commit = NULL;
-	struct find_leaf_ctx leaf_ctx;
+	struct find_leaf_ctx leaf_ctx = { 0 };
 	const char *leaf_name = NULL;
 	struct strbuf head_name = STRBUF_INIT;
 	struct stack_sequencer_run run = { 0 };
 	struct object_id new_branch_tip;
 	struct ref_transaction *tx = NULL;
+	struct move_child_snapshot *child_snaps = NULL;
+	int nchildren = 0;
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, opts, usage, 0);
@@ -2093,49 +2103,86 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 		goto out;
 	}
 
-	/* Find the leaf of the subtree rooted at `branch`. */
-	leaf_ctx.repo = repo;
-	leaf_ctx.root = branch;
-	leaf_ctx.leaf = NULL;
-	leaf_ctx.ambiguous = 0;
-	find_leaf_walk(repo, branch, &leaf_ctx);
-	if (leaf_ctx.ambiguous) {
-		free(leaf_ctx.leaf);
-		ret = error(_("'%s' has a diamond subtree; move each leaf "
-			      "chain separately"), branch);
-		goto out;
+	/*
+	 * --only: capture every direct child's refs/stack/<c> value so
+	 * we can restore them after the sequencer. Without this,
+	 * decorations on B's tip (which is also the stack-base of every
+	 * direct child) ride rebase.updateRefsInclude=refs/stack/ and
+	 * advance to the new B tip -- violating research \xc2\xa73.3.
+	 */
+	{
+		struct stack_graph g;
+		int i;
+		stack_graph_init(&g);
+		stack_graph_snapshot(repo, &g);
+		if (only) {
+			ALLOC_ARRAY(child_snaps, g.branches.nr ? g.branches.nr : 1);
+			for (i = 0; i < g.branches.nr; i++) {
+				const char *c = g.branches.items[i].string;
+				const char *cp =
+					strmap_get(&g.parent_of, c);
+				struct strbuf sref = STRBUF_INIT;
+				struct object_id soid;
+				if (!cp || strcmp(cp, branch))
+					continue;
+				strbuf_addf(&sref, "%s%s",
+					    STACK_REF_PREFIX, c);
+				if (refs_read_ref(get_main_ref_store(repo),
+						  sref.buf, &soid)) {
+					strbuf_release(&sref);
+					continue;
+				}
+				strbuf_release(&sref);
+				child_snaps[nchildren].name = xstrdup(c);
+				oidcpy(&child_snaps[nchildren].stack_oid,
+				       &soid);
+				nchildren++;
+			}
+		}
+		stack_graph_clear(&g);
 	}
-	leaf_name = leaf_ctx.leaf ? leaf_ctx.leaf : branch;
+
+	/*
+	 * Walk the leaf for the default (carry) path; for --only the
+	 * range stops at `branch` itself.
+	 */
+	if (only) {
+		leaf_name = branch;
+	} else {
+		leaf_ctx.repo = repo;
+		leaf_ctx.root = branch;
+		leaf_ctx.leaf = NULL;
+		leaf_ctx.ambiguous = 0;
+		find_leaf_walk(repo, branch, &leaf_ctx);
+		if (leaf_ctx.ambiguous) {
+			free(leaf_ctx.leaf);
+			ret = error(_("'%s' has a diamond subtree; move each "
+				      "leaf chain separately"), branch);
+			goto out;
+		}
+		leaf_name = leaf_ctx.leaf ? leaf_ctx.leaf : branch;
+	}
 
 	{
 		struct object_id leaf_tip;
 		if (resolve_branch_tip(repo, leaf_name, &leaf_tip)) {
 			ret = error(_("could not resolve leaf '%s'"),
 				    leaf_name);
-			free(leaf_ctx.leaf);
 			goto out;
 		}
 		strbuf_addf(&head_name, "refs/heads/%s", leaf_name);
 
 		/*
-		 * Detach HEAD before the sequencer runs.
-		 *
-		 * sequencer.c::add_decorations_to_list deliberately excludes
-		 * decoration->name == HEAD's symref from the update-refs list
-		 * ("the default rebase behavior" is expected to update that
-		 * ref via the head-name finalization). We disabled the
-		 * finalization in C31 by passing head_name=NULL, so leaving
-		 * HEAD on the moved branch would leak: refs/heads/<branch>
-		 * would not be updated by anyone. Detaching HEAD removes the
-		 * exclusion and lets do_update_refs advance every decoration
-		 * in range -- including refs/heads/<branch>.
+		 * Detach HEAD before the sequencer runs. See C34 commit
+		 * message for the full rationale (HEAD-equals-branch
+		 * exclusion in add_decorations_to_list, combined with our
+		 * head_name=NULL workaround, would leak refs/heads/<B>).
 		 */
 		{
 			struct reset_head_opts dh = { 0 };
 			struct object_id curhead;
 			if (repo_get_oid(repo, "HEAD", &curhead)) {
 				ret = error(_("could not read HEAD"));
-				free(leaf_ctx.leaf);
 				goto out;
 			}
 			dh.oid = &curhead;
@@ -2143,7 +2190,6 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 			dh.default_reflog_action = "stack";
 			if (reset_head(repo, &dh)) {
 				ret = error(_("could not detach HEAD"));
-				free(leaf_ctx.leaf);
 				goto out;
 			}
 		}
@@ -2154,15 +2200,13 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 		run.leaf = leaf_tip;
 		run.head_name = head_name.buf;
 		run.update_refs = 1;
-		run.op_name = "move";
+		run.op_name = only ? "move(--only)" : "move";
 		if (stack_run_sequencer(repo, &run)) {
 			ret = error(_("failed to replay '%s' chain onto '%s'"),
 				    branch, to);
-			free(leaf_ctx.leaf);
 			goto out;
 		}
 	}
-	free(leaf_ctx.leaf);
 
 	/* Re-read the branch tip after the sequencer rewrote it. */
 	if (refs_read_ref(get_main_ref_store(repo), branch_heads.buf,
@@ -2175,18 +2219,13 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 	/*
 	 * Update branch.<branch>.stackparent FIRST per the atomic-write
 	 * rule, then advance refs/stack/<branch> to `to`'s tip via the
-	 * ref-tx. The descendants' stackparents are unchanged (move
-	 * default carries them), and their refs/stack/<c> values were
-	 * advanced by the sequencer's do_update_refs + the
-	 * stack_restack_children-style reflog-only tagging that runs as
-	 * part of the sequencer when update_refs is set... actually no:
-	 * stack_run_sequencer alone does not emit the descendant reflog
-	 * tags. The intent is that the post-success path of the helper
-	 * does that. For move, we instead rely on the do_update_refs
-	 * carrying refs/stack/<c> via the rebase.updateRefsInclude config
-	 * established by `git stack init`. The reflog tag for those
-	 * descendants will read "rewritten during rebase"; a future commit
-	 * may post-tag them like stack_restack_children does.
+	 * ref-tx. With --only, the same tx also rewinds each direct
+	 * child's refs/stack/<c> to its pre-move value (the sequencer's
+	 * do_update_refs / update-refs config carried it forward; we
+	 * restore the research \xc2\xa73.3 contract by writing it back).
+	 *
+	 * For the default (carry) path, descendants' stackparents and
+	 * refs/stack/<c> values stay as the sequencer left them.
 	 */
 	{
 		char *cfg_file = repo_git_path(repo, "config");
@@ -2208,12 +2247,45 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 			    err.buf);
 		goto out;
 	}
-	stack_reflog_msg(&msg, "move", branch);
+	stack_reflog_msg(&msg, only ? "move(--only)" : "move", branch);
 	if (ref_transaction_update(tx, branch_stack.buf, &to_tip,
 				   &branch_base, NULL, NULL, 0,
 				   msg.buf, &err)) {
 		ret = error(_("ref-tx stack reseat failed: %s"), err.buf);
 		goto out;
+	}
+	if (only) {
+		int i;
+		for (i = 0; i < nchildren; i++) {
+			struct strbuf cref = STRBUF_INIT;
+			struct object_id cur;
+			struct strbuf cmsg = STRBUF_INIT;
+			strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX,
+				    child_snaps[i].name);
+			if (refs_read_ref(get_main_ref_store(repo),
+					  cref.buf, &cur)) {
+				strbuf_release(&cref);
+				continue;
+			}
+			if (oideq(&cur, &child_snaps[i].stack_oid)) {
+				strbuf_release(&cref);
+				continue;
+			}
+			stack_reflog_msg(&cmsg, "move(--only)",
+					 child_snaps[i].name);
+			if (ref_transaction_update(tx, cref.buf,
+						   &child_snaps[i].stack_oid,
+						   &cur, NULL, NULL, 0,
+						   cmsg.buf, &err)) {
+				strbuf_release(&cref);
+				strbuf_release(&cmsg);
+				ret = error(_("ref-tx child rewind failed: %s"),
+					    err.buf);
+				goto out;
+			}
+			strbuf_release(&cref);
+			strbuf_release(&cmsg);
+		}
 	}
 	if (ref_transaction_commit(tx, &err)) {
 		ret = error(_("ref-tx commit failed: %s"), err.buf);
@@ -2227,6 +2299,14 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 out:
 	if (tx)
 		ref_transaction_free(tx);
+	if (!only)
+		free(leaf_ctx.leaf);
+	if (child_snaps) {
+		int i;
+		for (i = 0; i < nchildren; i++)
+			free(child_snaps[i].name);
+		free(child_snaps);
+	}
 	free(branch);
 	strbuf_release(&branch_heads);
 	strbuf_release(&branch_stack);

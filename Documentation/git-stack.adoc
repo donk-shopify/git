@@ -202,7 +202,7 @@ frozen branch or frozen parent.
 	Route staged hunks to the nearest stack ancestor that last
 	touched them.
 
-'move' --to <branch>::
+'move' --to <branch> [--only]::
 	Replay the current branch and its descendants onto `<branch>`,
 	then reparent the current branch onto it.
 +
@@ -230,6 +230,18 @@ rebased by the sequencer, their `refs/heads/<c>` advance via
 `rebase.updateRefsInclude` config (set by `git stack init`). Their
 `branch.<c>.stackparent` values are unchanged because the parent
 chain inside the subtree stays the same.
++
+With `--only`, only the named branch's own commits ride along.
+Descendants are left in an intentionally inconsistent state: their
+`refs/heads/<c>` and tree still describe the pre-move topology, but
+their `branch.<c>.stackparent` still names the moved branch (which
+is now in a new position). Their `refs/stack/<c>` is explicitly
+rewound to its pre-move value (the sequencer's update-refs would
+have advanced it; the ref-tx writes it back) so a subsequent
+`git stack restack` from the moved branch replays each descendant's
+own commits onto the moved branch's new tip without re-applying the
+moved branch's commits a second time. This is the bug-prone case
+called out in research \xc2\xa73.3.
 
 'reorder'::
 	Rewrite the order of branches in the current stack.
