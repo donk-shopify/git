@@ -2015,7 +2015,219 @@ out:
 	string_list_clear(&children, 0);
 	return ret;
 }
-STACK_STUB(stack_split, "split")
+/* ------------------------------------------------------------------ */
+/* C41: split --by-commit                                              */
+/* ------------------------------------------------------------------ */
+
+static int stack_split_by_commit(struct repository *repo,
+				 const char *branch,
+				 const char **names,
+				 int nnames)
+{
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct object_id branch_tip, branch_base;
+	struct object_id *commits = NULL;
+	int ncommits = 0, alloc_commits = 0;
+	struct ref_transaction *tx = NULL;
+	int i, ret = 0;
+	struct rev_info revs;
+	struct commit *c;
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, branch);
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
+			  &branch_tip) ||
+	    refs_read_ref(get_main_ref_store(repo), stack_ref.buf,
+			  &branch_base)) {
+		ret = error(_("could not read '%s' tracking refs"), branch);
+		goto out;
+	}
+
+	/* Walk base..tip oldest-first into `commits`. */
+	repo_init_revisions(repo, &revs, NULL);
+	revs.reverse = 1;
+	revs.topo_order = 1;
+	revs.limited = 1;
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	{
+		struct object_id tcopy = branch_tip;
+		struct object_id bcopy = branch_base;
+		add_pending_oid(&revs, NULL, &tcopy, 0);
+		add_pending_oid(&revs, NULL, &bcopy, UNINTERESTING);
+	}
+	if (prepare_revision_walk(&revs)) {
+		release_revisions(&revs);
+		ret = error(_("could not walk '%s' commits"), branch);
+		goto out;
+	}
+	while ((c = get_revision(&revs))) {
+		ALLOC_GROW(commits, ncommits + 1, alloc_commits);
+		oidcpy(&commits[ncommits], &c->object.oid);
+		ncommits++;
+	}
+	release_revisions(&revs);
+
+	if (ncommits < nnames + 1) {
+		ret = error(_("not enough commits on '%s' to split into "
+			      "%d new branches (have %d, need at least %d)"),
+			    branch, nnames, ncommits, nnames + 1);
+		goto out;
+	}
+
+	/* Validate every target name does not yet exist. */
+	for (i = 0; i < nnames; i++) {
+		struct strbuf nref = STRBUF_INIT;
+		struct object_id noid;
+		strbuf_addf(&nref, "refs/heads/%s", names[i]);
+		if (!refs_read_ref(get_main_ref_store(repo), nref.buf,
+				   &noid)) {
+			strbuf_release(&nref);
+			ret = error(_("branch '%s' already exists"),
+				    names[i]);
+			goto out;
+		}
+		strbuf_release(&nref);
+	}
+
+	/*
+	 * Assignments (oldest-first index):
+	 *   commits[0..ncommits-nnames-1] stay on `branch` (current)
+	 *   commits[ncommits-nnames..ncommits-1] go to names[0..nnames-1]
+	 *     one each, in order.
+	 */
+
+	/* Config writes first (atomic-write rule). */
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		for (i = 0; i < nnames; i++) {
+			const char *prev = (i == 0) ? branch : names[i - 1];
+			char *key = xstrfmt("branch.%s.stackparent",
+					    names[i]);
+			if (repo_config_set_in_file_gently(repo, cfg_file,
+							   key, NULL,
+							   prev) < 0) {
+				ret = error(_("failed to set %s"), key);
+				free(key);
+				free(cfg_file);
+				goto out;
+			}
+			free(key);
+		}
+		free(cfg_file);
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref-tx: %s"), err.buf);
+		goto out;
+	}
+
+	/* Rewind `branch`'s tip to the last commit it keeps. */
+	{
+		const struct object_id *new_branch_tip =
+			&commits[ncommits - nnames - 1];
+		stack_reflog_msg(&msg, "split(--by-commit)", branch);
+		if (ref_transaction_update(tx, head_ref.buf, new_branch_tip,
+					   &branch_tip, NULL, NULL, 0,
+					   msg.buf, &err)) {
+			ret = error(_("ref-tx branch rewind failed: %s"),
+				    err.buf);
+			goto out;
+		}
+	}
+
+	/* Create each new branch ref + its refs/stack anchor. */
+	for (i = 0; i < nnames; i++) {
+		const struct object_id *tip = &commits[ncommits - nnames + i];
+		const struct object_id *base =
+			(i == 0) ? &commits[ncommits - nnames - 1]
+				 : &commits[ncommits - nnames + i - 1];
+		struct strbuf bref = STRBUF_INIT;
+		struct strbuf sref = STRBUF_INIT;
+		strbuf_addf(&bref, "refs/heads/%s", names[i]);
+		strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, names[i]);
+		strbuf_reset(&msg);
+		stack_reflog_msg(&msg, "split(--by-commit)", names[i]);
+		if (ref_transaction_update(tx, bref.buf, tip,
+					   null_oid(the_hash_algo),
+					   NULL, NULL, 0, msg.buf, &err) ||
+		    ref_transaction_update(tx, sref.buf, base,
+					   null_oid(the_hash_algo),
+					   NULL, NULL, 0, msg.buf, &err)) {
+			strbuf_release(&bref);
+			strbuf_release(&sref);
+			ret = error(_("ref-tx create failed: %s"), err.buf);
+			goto out;
+		}
+		strbuf_release(&bref);
+		strbuf_release(&sref);
+	}
+
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+	/* Restore HEAD to the original (now-rewound) branch. */
+	if (stack_switch_worktree(repo, branch))
+		ret = error(_("failed to refresh worktree for '%s'"), branch);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(commits);
+	strbuf_release(&head_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	return ret;
+}
+
+static int stack_split(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	int by_commit = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "by-commit", &by_commit,
+			 N_("split at commit boundaries; arguments name "
+			    "the new branches")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack split --by-commit <name>..."),
+		NULL,
+	};
+	char *branch = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	if (!by_commit) {
+		ret = error(_("a mode flag is required (--by-commit)"));
+		goto out;
+	}
+	if (argc < 2) {
+		ret = error(_("at least one new branch name is required"));
+		goto out;
+	}
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+
+	ret = stack_split_by_commit(repo, branch, argv + 1, argc - 1);
+
+out:
+	free(branch);
+	return ret;
+}
 STACK_STUB(stack_absorb, "absorb")
 /* ------------------------------------------------------------------ */
 /* C34: move (default carries descendants)                             */

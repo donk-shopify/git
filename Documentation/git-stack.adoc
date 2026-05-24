@@ -201,8 +201,24 @@ dangling. The worktree already matches the new parent tip in both
 paths, so no `unpack-trees` runs in the fast path. Refuses on a
 frozen branch or frozen parent.
 
-'split'::
-	Cut history or working tree into multiple chained branches.
+'split' --by-commit <name> [<name>...]::
+	Split the current branch at commit boundaries. The current
+	branch keeps the OLDEST commits and each subsequent commit is
+	assigned to a new branch in the order the names appear: the
+	first named branch is parented at the current branch, the
+	second is parented at the first, and so on. Each new branch
+	gets exactly one commit (a 3-commit branch split with two new
+	names produces a 3-branch linear chain).
++
+The current branch must have at least `<name-count> + 1` commits on
+its base; otherwise the split is refused with "not enough commits".
+Any name already taken by a local branch is also refused with
+"already exists".
++
+The operation does not rewrite any commits -- it only repoints
+`refs/heads/<branch>` to the boundary commit and creates each new
+branch (with its `refs/stack/<name>` and `branch.<name>.stackparent`)
+in a single ref transaction. HEAD stays on the current branch.
 
 'absorb'::
 	Route staged hunks to the nearest stack ancestor that last
