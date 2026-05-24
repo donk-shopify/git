@@ -49,9 +49,8 @@ SUBCOMMANDS="init track untrack parent children create modify squash
 for sub in $SUBCOMMANDS
 do
 	case $sub in
-	init)
-		# init is implemented from C6 onward; the stub test no
-		# longer applies.
+	init|track|untrack)
+		# implemented; the stub test no longer applies.
 		continue ;;
 	esac
 	test_expect_success "git stack $sub is recognised as a stub" "
@@ -143,6 +142,122 @@ test_expect_success 'init falls back to master when no origin and no main' '
 		test_commit base &&
 		git stack init &&
 		test "$(git config --local stack.trunk)" = "refs/heads/master"
+	)
+'
+
+# -------------------------------------------------------------------
+# track / untrack (C7 tests / C8 implementation)
+# -------------------------------------------------------------------
+
+setup_two_branch_repo () {
+	git init "$1" &&
+	(
+		cd "$1" &&
+		test_commit base &&
+		git branch parent &&
+		git switch -c child &&
+		test_commit c1 &&
+		git stack init
+	)
+}
+
+test_expect_success 'track creates ref and config atomically' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		git stack track child --parent parent &&
+		test "$(git config --local branch.child.stackParent)" = parent &&
+		test -n "$(git rev-parse --verify refs/stack/child)" &&
+		test "$(git rev-parse refs/stack/child)" = "$(git rev-parse parent)"
+	)
+'
+
+test_expect_success 'track on current branch when no name given' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		git stack track --parent parent &&
+		test "$(git config --local branch.child.stackParent)" = parent
+	)
+'
+
+test_expect_success 'track refuses unknown parent' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		test_must_fail git stack track child --parent nope 2>err &&
+		test_grep "does not exist" err
+	)
+'
+
+test_expect_success 'track detects direct cycle' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		git stack track child --parent parent &&
+		test_must_fail git stack track parent --parent child 2>err &&
+		test_grep "cycle" err
+	)
+'
+
+test_expect_success 'untrack removes both ref and config' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		git stack track child --parent parent &&
+		git stack untrack child &&
+		test_must_fail git config --local --get branch.child.stackParent &&
+		test_must_fail git rev-parse --verify refs/stack/child
+	)
+'
+
+test_expect_success 'untrack refuses to drop a parent referenced by children' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git branch top &&
+		git branch mid &&
+		git stack track mid --parent main &&
+		git stack track top --parent mid &&
+		test_must_fail git stack untrack mid 2>err &&
+		test_grep "children" err
+	)
+'
+
+test_expect_success 'untrack --force drops a parent referenced by children' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git branch top &&
+		git branch mid &&
+		git stack track mid --parent main &&
+		git stack track top --parent mid &&
+		git stack untrack --force mid &&
+		test_must_fail git rev-parse --verify refs/stack/mid
+	)
+'
+
+test_expect_success 'untrack reconciles a config-only half-write' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_repo w &&
+	(
+		cd w &&
+		git config --local branch.child.stackParent parent &&
+		# refs/stack/child intentionally missing; untrack must clear
+		# the dangling config.
+		git stack untrack child &&
+		test_must_fail git config --local --get branch.child.stackParent
 	)
 '
 
