@@ -248,6 +248,30 @@ test_expect_success 'untrack --force drops a parent referenced by children' '
 	)
 '
 
+test_expect_success 'track on an already-tracked branch reparents it' '
+	test_when_finished "rm -rf w" &&
+	# Build a fixture: parentA and parentB both off main; child
+	# starts tracked at parentA.
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git branch parentA &&
+		git branch parentB &&
+		git switch -c child &&
+		test_commit c1 &&
+		git stack track child --parent parentA &&
+		test "$(git config --local branch.child.stackParent)" = parentA &&
+		# Reparent via track.
+		git stack track child --parent parentB 2>err &&
+		test "$(git config --local branch.child.stackParent)" = parentB &&
+		test "$(git rev-parse refs/stack/child)" = "$(git rev-parse parentB)" &&
+		# A reparent should advise the user to restack.
+		test_grep "git stack restack" err
+	)
+'
+
 test_expect_success 'untrack reconciles a config-only half-write' '
 	test_when_finished "rm -rf w" &&
 	setup_two_branch_repo w &&

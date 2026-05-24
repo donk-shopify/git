@@ -1093,6 +1093,26 @@ static int stack_track(int argc, const char **argv, const char *prefix,
 		goto out;
 	}
 
+	/*
+	 * C39: if `branch` already has a recorded stack parent, this is a
+	 * pure structure-change reparent. The schema write below
+	 * overwrites both branch.<B>.stackparent and refs/stack/<B>, but
+	 * the branch's actual commits stay where they were -- they will
+	 * not magically apply onto the new parent's tip. Hint the user.
+	 */
+	{
+		char *existing = NULL;
+		if (!stack_schema_read_parent(repo, branch, &existing) &&
+		    existing) {
+			fprintf(stderr,
+				_("hint: '%s' was already tracked; run "
+				  "`git stack restack` from '%s' to replay "
+				  "its commits onto the new parent.\n"),
+				branch, parent);
+			free(existing);
+		}
+	}
+
 	ret = stack_schema_write(repo, branch, parent, &parent_oid, "track");
 out:
 	free(branch_buf);

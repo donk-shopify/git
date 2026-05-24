@@ -95,6 +95,12 @@ Without `--reinit`, refuses to run if `stack.trunk` is already set.
 	`refs/stack/<branch>` atomically (config first, ref-tx second).
 	Refuses if `<parent>` does not resolve to a local branch or if
 	the assignment would close a cycle in the recorded parent graph.
++
+If `<branch>` is already tracked, `track` is a pure
+structure-changing reparent: it rewrites the schema but does NOT
+replay `<branch>`'s commits onto the new parent. Prints a hint
+suggesting `git stack restack` to bring the worktree consistent
+with the new parent pointer.
 
 'untrack' [--force] [<branch>]::
 	Forget `<branch>`'s parent: delete `refs/stack/<branch>` and
