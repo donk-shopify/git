@@ -72,9 +72,22 @@ recognise them later.
 
 COMMANDS
 --------
-'init'::
+'init' [--reinit] [<trunk>]::
 	Declare the stack's trunk branch and enable stack-aware rebase
 	for this repository.
++
+`<trunk>` is the short name of the branch (e.g. `main`) and must
+resolve to an existing `refs/heads/<trunk>`. When omitted, the trunk
+is autodetected: first by reading `refs/remotes/origin/HEAD`, then by
+falling back to a local `main`, then `master`.
++
+Writes two values to the repository's local config:
++
+* `stack.trunk = refs/heads/<trunk>`
+* `rebase.updateRefsInclude = refs/stack/` (idempotent: a re-run with
+  `--reinit` does not duplicate the entry).
++
+Without `--reinit`, refuses to run if `stack.trunk` is already set.
 
 'track'::
 	Record `<branch>`'s parent branch.
@@ -157,10 +170,16 @@ Configuration variables introduced and consumed by `git stack` are
 documented at the commit that introduces each variable. The variables in
 this category are:
 
-* `stack.trunk` — written by `git stack init`.
-* `rebase.updateRefsInclude` — Git core config; written by
-  `git stack init` to teach `git rebase --update-refs` about the
-  `refs/stack/` namespace.
+`stack.trunk`::
+	Fully-qualified ref name of the trunk branch (e.g.
+	`refs/heads/main`). Written by `git stack init`; consulted by
+	every subcommand that needs to know the bottom of the stack.
+
+`rebase.updateRefsInclude`::
+	Core Git config (multi-valued) listing ref-namespace prefixes
+	that `git rebase --update-refs` will carry through a rebase in
+	addition to `refs/heads/`. `git stack init` adds `refs/stack/`
+	so base anchors travel with their parents automatically.
 * `branch.<name>.stackParent` — written by `git stack track`.
 * `stack.frozen.<name>` — written by `git stack freeze` /
   `git stack unfreeze`.

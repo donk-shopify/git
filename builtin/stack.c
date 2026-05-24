@@ -251,7 +251,114 @@ static int fn(int argc UNUSED, const char **argv UNUSED, \
 	return stack_not_implemented(name); \
 }
 
-STACK_STUB(stack_init, "init")
+/* ------------------------------------------------------------------ */
+/* C6: init                                                            */
+/* ------------------------------------------------------------------ */
+
+static int detect_trunk(struct repository *repo, struct strbuf *out)
+{
+	struct object_id oid;
+	struct ref_store *rs = get_main_ref_store(repo);
+
+	if (refs_resolve_ref_unsafe(rs, "refs/remotes/origin/HEAD",
+				    RESOLVE_REF_READING, &oid, NULL)) {
+		const char *target;
+		int flags = 0;
+		target = refs_resolve_ref_unsafe(rs, "refs/remotes/origin/HEAD",
+						 RESOLVE_REF_NO_RECURSE,
+						 NULL, &flags);
+		if (target && (flags & REF_ISSYMREF) &&
+		    skip_prefix(target, "refs/remotes/origin/", &target)) {
+			strbuf_addstr(out, target);
+			return 0;
+		}
+	}
+	if (refs_resolve_ref_unsafe(rs, "refs/heads/main",
+				    RESOLVE_REF_READING, &oid, NULL)) {
+		strbuf_addstr(out, "main");
+		return 0;
+	}
+	if (refs_resolve_ref_unsafe(rs, "refs/heads/master",
+				    RESOLVE_REF_READING, &oid, NULL)) {
+		strbuf_addstr(out, "master");
+		return 0;
+	}
+	return error(_("could not auto-detect trunk; pass <trunk> explicitly"));
+}
+
+static int stack_init(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	int reinit = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "reinit", &reinit,
+			 N_("overwrite existing stack.trunk")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack init [--reinit] [<trunk>]"),
+		NULL,
+	};
+	struct strbuf trunk = STRBUF_INIT;
+	struct strbuf trunk_ref = STRBUF_INIT;
+	char *existing = NULL;
+	char *cfg_file = NULL;
+	struct object_id oid;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc > 1)
+		usage_with_options(usage, opts);
+
+	if (argc == 1)
+		strbuf_addstr(&trunk, argv[0]);
+	else if (detect_trunk(repo, &trunk))
+		return 1;
+
+	strbuf_addf(&trunk_ref, "refs/heads/%s", trunk.buf);
+	if (!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+				     trunk_ref.buf, RESOLVE_REF_READING,
+				     &oid, NULL)) {
+		ret = error(_("trunk branch '%s' does not exist"), trunk.buf);
+		goto out;
+	}
+
+	if (!repo_config_get_string(repo, "stack.trunk", &existing) &&
+	    existing && !reinit) {
+		ret = error(_("stack is already initialized (stack.trunk=%s); "
+			      "pass --reinit to overwrite"), existing);
+		goto out;
+	}
+
+	cfg_file = repo_git_path(repo, "config");
+	if (repo_config_set_in_file_gently(repo, cfg_file, "stack.trunk",
+					   NULL, trunk_ref.buf) < 0) {
+		ret = error(_("failed to set stack.trunk"));
+		goto out;
+	}
+
+	/*
+	 * Append refs/stack/ to rebase.updateRefsInclude using the
+	 * FIXED_VALUE pattern so a re-run never duplicates the entry.
+	 */
+	if (repo_config_set_multivar_in_file_gently(
+			repo, cfg_file,
+			"rebase.updaterefsinclude",
+			"refs/stack/",
+			"refs/stack/",
+			NULL,
+			CONFIG_FLAGS_FIXED_VALUE) < 0) {
+		ret = error(_("failed to set rebase.updateRefsInclude"));
+		goto out;
+	}
+
+out:
+	free(existing);
+	free(cfg_file);
+	strbuf_release(&trunk);
+	strbuf_release(&trunk_ref);
+	return ret;
+}
 STACK_STUB(stack_track, "track")
 STACK_STUB(stack_untrack, "untrack")
 STACK_STUB(stack_parent, "parent")
