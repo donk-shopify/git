@@ -48,6 +48,12 @@ SUBCOMMANDS="init track untrack parent children create modify squash
 
 for sub in $SUBCOMMANDS
 do
+	case $sub in
+	init)
+		# init is implemented from C6 onward; the stub test no
+		# longer applies.
+		continue ;;
+	esac
 	test_expect_success "git stack $sub is recognised as a stub" "
 		test_when_finished 'rm -rf workspace' &&
 		git init workspace &&
@@ -58,5 +64,86 @@ do
 		)
 	"
 done
+
+# -------------------------------------------------------------------
+# init (C5 tests / C6 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'init on a clean repo sets trunk and updateRefsInclude' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test "$(git config --local stack.trunk)" = "refs/heads/main" &&
+		test "$(git config --local --get-all rebase.updateRefsInclude | grep -c "^refs/stack/$")" = 1
+	)
+'
+
+test_expect_success 'init with explicit trunk argument' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git branch trunk &&
+		git stack init trunk &&
+		test "$(git config --local stack.trunk)" = "refs/heads/trunk"
+	)
+'
+
+test_expect_success 'double init dies' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test_must_fail git stack init 2>err &&
+		test_grep "already initialized" err
+	)
+'
+
+test_expect_success 'init --reinit overwrites trunk and is idempotent' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git branch alt &&
+		git stack init &&
+		git stack init --reinit alt &&
+		test "$(git config --local stack.trunk)" = "refs/heads/alt" &&
+		# rebase.updateRefsInclude must not be duplicated.
+		test "$(git config --local --get-all rebase.updateRefsInclude | grep -c "^refs/stack/$")" = 1
+	)
+'
+
+test_expect_success 'init detects trunk via origin/HEAD' '
+	test_when_finished "rm -rf u d" &&
+	git init -b custom u &&
+	(
+		cd u &&
+		test_commit base
+	) &&
+	git clone u d &&
+	(
+		cd d &&
+		git stack init &&
+		test "$(git config --local stack.trunk)" = "refs/heads/custom"
+	)
+'
+
+test_expect_success 'init falls back to master when no origin and no main' '
+	test_when_finished "rm -rf w" &&
+	git init -b master w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test "$(git config --local stack.trunk)" = "refs/heads/master"
+	)
+'
 
 test_done
