@@ -46,6 +46,30 @@ that drives `git stack` for local mutations and uses plain `git fetch` /
 `git push` for the wire.
 
 
+METADATA SCHEMA
+---------------
+
+`git stack` keeps three pieces of state per tracked branch, each in its
+natural home:
+
+* `stack.trunk` (local config) records the stack's trunk branch.
+* `branch.<name>.stackParent` (local config) records the parent's
+  *name*. Names are insensitive to history rewrites and are renamed
+  explicitly by `git stack rename`.
+* `refs/stack/<name>` (regular ref) records the parent's *tip commit*
+  at the moment `<name>` was last seated. This commit lies inside
+  the rebased range whenever the parent is rebased with
+  `--update-refs`, which is what carries the base anchor along for
+  free (see linkgit:git-rebase[1]).
+
+Mutators that touch both stores order their writes config-first,
+ref-transaction-second, so a crash mid-write leaves either no change or
+a config-only state that re-running `git stack track` / `git stack
+untrack` reconciles. All ref updates from `git stack` mutators tag
+their reflog message as `stack(<op>): <branch>` so `git stack undo` can
+recognise them later.
+
+
 COMMANDS
 --------
 'init'::

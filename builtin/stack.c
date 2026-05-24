@@ -2,13 +2,234 @@
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
 #include "builtin.h"
+#include "config.h"
 #include "gettext.h"
+#include "hex.h"
+#include "object-name.h"
 #include "parse-options.h"
+#include "path.h"
+#include "refs.h"
+#include "strbuf.h"
+#include "string-list.h"
 
 static char const * const builtin_stack_usage[] = {
 	N_("git stack <subcommand> [<options>]"),
 	NULL
 };
+
+/* ------------------------------------------------------------------ */
+/* C4 helpers: schema read/write, cycle detection, reflog tagging.    */
+/* ------------------------------------------------------------------ */
+
+#define STACK_REF_PREFIX "refs/stack/"
+
+/*
+ * Format the canonical reflog message for any ref update performed by a
+ * stack mutator. The convention is `stack(<op>): <branch>` so that
+ * `git stack undo` (C55) can identify entries that came from this builtin.
+ */
+static void stack_reflog_msg(struct strbuf *out, const char *op,
+			     const char *branch)
+{
+	strbuf_reset(out);
+	strbuf_addf(out, "stack(%s): %s", op, branch ? branch : "");
+}
+
+/*
+ * The helpers below are introduced together so each subsequent
+ * subcommand-implementation commit can pull them in without churning
+ * the file. They start out unused; MAYBE_UNUSED keeps -Werror happy in
+ * developer builds. The annotation is removed from each helper at the
+ * commit that first consumes it.
+ */
+
+/* Read branch.<branch>.stackParent into *out. Caller frees. */
+MAYBE_UNUSED
+static int stack_schema_read_parent(struct repository *repo,
+				    const char *branch, char **out)
+{
+	struct strbuf key = STRBUF_INIT;
+	char *val = NULL;
+	int ret;
+
+	strbuf_addf(&key, "branch.%s.stackparent", branch);
+	ret = repo_config_get_string(repo, key.buf, &val);
+	strbuf_release(&key);
+	if (ret) {
+		*out = NULL;
+		return ret;
+	}
+	*out = val;
+	return 0;
+}
+
+/*
+ * Write the atomic representation of `branch.<branch>.stackParent =
+ * <parent_name>` together with `refs/stack/<branch> = <parent_tip>`.
+ *
+ * Atomicity ordering: per operating rule, config write first, ref
+ * transaction commit second, so a crash leaves either no change or a
+ * recoverable config-only state that re-running track/untrack reconciles.
+ */
+MAYBE_UNUSED
+static int stack_schema_write(struct repository *repo,
+			      const char *branch,
+			      const char *parent_name,
+			      const struct object_id *parent_tip,
+			      const char *op)
+{
+	struct strbuf key = STRBUF_INIT;
+	struct strbuf refname = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct strbuf err = STRBUF_INIT;
+	char *cfg_file = repo_git_path(repo, "config");
+	int ret = 0;
+
+	strbuf_addf(&key, "branch.%s.stackparent", branch);
+	if (repo_config_set_in_file_gently(repo, cfg_file, key.buf, NULL,
+					   parent_name) < 0) {
+		ret = error(_("failed to set %s"), key.buf);
+		goto out;
+	}
+
+	strbuf_addf(&refname, "%s%s", STACK_REF_PREFIX, branch);
+	stack_reflog_msg(&msg, op, branch);
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	if (ref_transaction_update(tx, refname.buf, parent_tip, NULL,
+				   NULL, NULL, 0, msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&key);
+	strbuf_release(&refname);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	free(cfg_file);
+	return ret;
+}
+
+/*
+ * Inverse of stack_schema_write: clear branch.<branch>.stackParent and
+ * delete refs/stack/<branch>. Same atomicity ordering.
+ */
+MAYBE_UNUSED
+static int stack_schema_clear(struct repository *repo,
+			      const char *branch,
+			      const char *op)
+{
+	struct strbuf key = STRBUF_INIT;
+	struct strbuf refname = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	char *cfg_file = repo_git_path(repo, "config");
+	int ret = 0;
+
+	strbuf_addf(&key, "branch.%s.stackparent", branch);
+	if (repo_config_set_in_file_gently(repo, cfg_file, key.buf, NULL,
+					   NULL) < 0) {
+		/* Tolerate the key not being set already. */
+	}
+
+	strbuf_addf(&refname, "%s%s", STACK_REF_PREFIX, branch);
+	stack_reflog_msg(&msg, op, branch);
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	if (ref_transaction_delete(tx, refname.buf, NULL, NULL,
+				   0, msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		/*
+		 * If the ref doesn't exist that's fine: the schema is
+		 * already partially cleared.
+		 */
+		strbuf_reset(&err);
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&key);
+	strbuf_release(&refname);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	free(cfg_file);
+	return ret;
+}
+
+/*
+ * Walk branch.<x>.stackParent starting at `candidate_parent` and look for
+ * `branch`. Returns 1 if a cycle would result from making
+ * `candidate_parent` the parent of `branch`, 0 otherwise.
+ */
+MAYBE_UNUSED
+static int stack_detect_cycle(struct repository *repo, const char *branch,
+			      const char *candidate_parent)
+{
+	char *cursor = xstrdup(candidate_parent);
+	int cycle = 0;
+
+	/* Avoid runaway in case of corrupt config: hard cap at 4096 hops. */
+	for (int i = 0; i < 4096 && cursor; i++) {
+		char *next = NULL;
+
+		if (!strcmp(cursor, branch)) {
+			cycle = 1;
+			break;
+		}
+		if (stack_schema_read_parent(repo, cursor, &next) || !next)
+			break;
+		free(cursor);
+		cursor = next;
+	}
+	free(cursor);
+	return cycle;
+}
+
+struct stack_iter_ctx {
+	int (*cb)(const char *branch, void *data);
+	void *data;
+};
+
+static int stack_iter_cb(const struct reference *ref, void *cb_data)
+{
+	struct stack_iter_ctx *c = cb_data;
+	if (!starts_with(ref->name, STACK_REF_PREFIX))
+		return 0;
+	return c->cb(ref->name + strlen(STACK_REF_PREFIX), c->data);
+}
+
+/*
+ * Visit every tracked branch (every ref under refs/stack/) and call `cb`
+ * with the branch's short name.
+ */
+MAYBE_UNUSED
+static int stack_for_each_tracked_branch(struct repository *repo,
+					 int (*cb)(const char *branch,
+						   void *data),
+					 void *data)
+{
+	struct stack_iter_ctx ctx = { .cb = cb, .data = data };
+	struct refs_for_each_ref_options opts = {
+		.prefix = STACK_REF_PREFIX,
+	};
+	return refs_for_each_ref_ext(get_main_ref_store(repo),
+				     stack_iter_cb, &ctx, &opts);
+}
 
 /*
  * The full subcommand surface (research \xc2\xa73.4). Every subcommand from C2
