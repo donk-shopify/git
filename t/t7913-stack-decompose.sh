@@ -78,4 +78,72 @@ test_expect_success 'split --by-commit refuses when a target branch already exis
 	)
 '
 
+# -------------------------------------------------------------------
+# split --by-file (C42 tests / C43 implementation)
+# -------------------------------------------------------------------
+
+# A single commit that touches two files is split: the named pathspec
+# moves to a NEW branch on top of the current one, and the current
+# branch's tip is rewritten to no longer include those changes.
+
+test_expect_success 'split --by-file moves matching paths to a new branch above' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		# A single commit touching two files.
+		echo aaa >a.txt &&
+		echo bbb >b.txt &&
+		git add a.txt b.txt &&
+		git commit -q -m mixed &&
+		# Split: move a.txt out of feat into a new branch a-only.
+		git stack split --by-file a.txt a-only &&
+		# feat tip no longer has a.txt as a change vs main.
+		test_must_fail git diff --quiet refs/heads/main..refs/heads/feat -- b.txt &&
+		git diff --quiet refs/heads/main..refs/heads/feat -- a.txt &&
+		# a-only contains a.txt (relative to feat).
+		test_must_fail git diff --quiet refs/heads/feat..refs/heads/a-only -- a.txt &&
+		# a-only tip equals what feat used to be (full original tree).
+		test "$(git ls-tree -r --name-only refs/heads/a-only | sort)" = "$(printf "%s\n" a.txt b.txt base.t)" &&
+		# Schema: a-only is parented at feat.
+		test "$(git config branch.a-only.stackparent)" = feat &&
+		test "$(git rev-parse refs/stack/a-only)" = "$(git rev-parse refs/heads/feat)"
+	)
+'
+
+test_expect_success 'split --by-file refuses when the pathspec matches no changes' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		echo aaa >a.txt &&
+		git add a.txt &&
+		git commit -q -m only-a &&
+		test_must_fail git stack split --by-file nothere.txt newbr 2>err &&
+		test_grep "no matching changes" err
+	)
+'
+
+test_expect_success 'split --by-file refuses on the bottom commit (no parent diff)' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git switch -c root_branch &&
+		# root_branch has no recorded base inside the stack (no
+		# create), so split --by-file has no parent diff to work
+		# with. Refuses.
+		test_must_fail git stack split --by-file base.t newbr 2>err &&
+		test_grep "not a tracked stack branch" err
+	)
+'
+
 test_done
