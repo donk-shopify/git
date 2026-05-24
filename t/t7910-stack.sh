@@ -382,4 +382,125 @@ test_expect_success 'create with staged changes commits in-place' '
 	)
 '
 
+# -------------------------------------------------------------------
+# pop (C15 tests / C16 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'pop on a leaf branches back to parent' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		echo wt-content >wt.t &&
+		git stack pop &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/main &&
+		test -f wt.t &&
+		test_must_fail git rev-parse --verify refs/heads/feat &&
+		test_must_fail git rev-parse --verify refs/stack/feat &&
+		test_must_fail git config --local --get branch.feat.stackParent
+	)
+'
+
+# -------------------------------------------------------------------
+# rename (C17 tests / C18 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'rename rewrites branch, stack ref, and child stackParent' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create mid &&
+		git stack create top &&
+		git switch mid &&
+		old_oid=$(git rev-parse HEAD) &&
+		old_base=$(git rev-parse refs/stack/mid) &&
+		git stack rename middle &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/middle &&
+		test "$(git rev-parse refs/heads/middle)" = "$old_oid" &&
+		test "$(git rev-parse refs/stack/middle)" = "$old_base" &&
+		test_must_fail git rev-parse --verify refs/heads/mid &&
+		test_must_fail git rev-parse --verify refs/stack/mid &&
+		test "$(git config --local branch.top.stackParent)" = middle
+	)
+'
+
+# -------------------------------------------------------------------
+# delete (C19 tests / C20 implementation, leafy-children only)
+# -------------------------------------------------------------------
+
+test_expect_success 'delete a leaf branch removes both refs and config' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create leaf &&
+		git switch main &&
+		git stack delete leaf &&
+		test_must_fail git rev-parse --verify refs/heads/leaf &&
+		test_must_fail git rev-parse --verify refs/stack/leaf &&
+		test_must_fail git config --local --get branch.leaf.stackParent
+	)
+'
+
+test_expect_success 'delete a mid-stack branch with leafy children repoints them' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create mid &&
+		# Create two leafy children of mid (no descendants of their own).
+		git branch leafA mid &&
+		git stack track leafA --parent mid &&
+		git branch leafB mid &&
+		git stack track leafB --parent mid &&
+		git switch main &&
+		parent_tip=$(git rev-parse main) &&
+		git stack delete mid &&
+		test "$(git config --local branch.leafA.stackParent)" = main &&
+		test "$(git config --local branch.leafB.stackParent)" = main &&
+		test "$(git rev-parse refs/stack/leafA)" = "$parent_tip" &&
+		test "$(git rev-parse refs/stack/leafB)" = "$parent_tip"
+	)
+'
+
+# -------------------------------------------------------------------
+# prune-merged (C21 tests / C22 implementation, leafy-children only)
+# -------------------------------------------------------------------
+
+test_expect_success 'prune-merged deletes branches that are ancestors of trunk' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		# Three children of main; two are pure ancestors (nothing
+		# above base), one has its own commit that lives ahead of
+		# trunk.
+		git branch merged1 main &&
+		git stack track merged1 --parent main &&
+		git branch merged2 main &&
+		git stack track merged2 --parent main &&
+		git switch -c live main &&
+		test_commit ahead &&
+		git stack track --parent main &&
+		git switch main &&
+		git stack prune-merged &&
+		test_must_fail git rev-parse --verify refs/heads/merged1 &&
+		test_must_fail git rev-parse --verify refs/heads/merged2 &&
+		test "$(git rev-parse --verify refs/heads/live)" != "" &&
+		test "$(git config --local branch.live.stackParent)" = main
+	)
+'
+
 test_done
