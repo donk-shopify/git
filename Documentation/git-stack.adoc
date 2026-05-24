@@ -163,7 +163,10 @@ subcommand documents its column layout in its COMMANDS entry.
 	Delete a branch, reseating its descendants onto its parent.
 
 'pop'::
-	Drop the current branch, keeping the working tree.
+	Switch HEAD to the recorded parent of the current branch, then
+	delete `refs/heads/<current>` + `refs/stack/<current>` and clear
+	`branch.<current>.stackParent`. The worktree contents survive
+	the switch (reset_head() runs without RESET_HEAD_HARD).
 
 'rename'::
 	Rename the current branch and update every referrer.

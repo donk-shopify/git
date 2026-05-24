@@ -467,17 +467,24 @@ out:
 /* C8: track / untrack                                                 */
 /* ------------------------------------------------------------------ */
 
-static const char *current_branch_name(struct repository *repo)
+/*
+ * Return the short name of the branch HEAD points at as a heap-allocated
+ * string the caller must free. NULL when HEAD is detached or otherwise
+ * unresolvable. The xstrdup is essential: refs_resolve_ref_unsafe shares
+ * an internal buffer with subsequent ref operations.
+ */
+static char *current_branch_name(struct repository *repo)
 {
 	int flags = 0;
 	const char *full = refs_resolve_ref_unsafe(get_main_ref_store(repo),
 						   "HEAD",
 						   RESOLVE_REF_READING,
 						   NULL, &flags);
+	const char *shortn;
 	if (!full || !(flags & REF_ISSYMREF))
 		return NULL;
-	if (skip_prefix(full, "refs/heads/", &full))
-		return full;
+	if (skip_prefix(full, "refs/heads/", &shortn))
+		return xstrdup(shortn);
 	return NULL;
 }
 
@@ -525,8 +532,10 @@ static int stack_track(int argc, const char **argv, const char *prefix,
 		N_("git stack track [<branch>] --parent <parent>"),
 		NULL,
 	};
+	char *branch_buf = NULL;
 	const char *branch;
 	struct object_id parent_oid;
+	int ret;
 
 	argc = parse_options(argc, argv, prefix, opts, usage, 0);
 	if (argc > 1)
@@ -537,21 +546,31 @@ static int stack_track(int argc, const char **argv, const char *prefix,
 	if (argc == 1)
 		branch = argv[0];
 	else {
-		branch = current_branch_name(repo);
-		if (!branch)
+		branch_buf = current_branch_name(repo);
+		if (!branch_buf)
 			return error(_("could not determine current branch"));
+		branch = branch_buf;
 	}
 
-	if (!strcmp(branch, parent))
-		return error(_("a branch cannot be its own parent"));
+	if (!strcmp(branch, parent)) {
+		ret = error(_("a branch cannot be its own parent"));
+		goto out;
+	}
 
-	if (resolve_branch_tip(repo, parent, &parent_oid))
-		return error(_("parent branch '%s' does not exist"), parent);
+	if (resolve_branch_tip(repo, parent, &parent_oid)) {
+		ret = error(_("parent branch '%s' does not exist"), parent);
+		goto out;
+	}
 
-	if (stack_detect_cycle(repo, branch, parent))
-		return error(_("refusing to introduce a cycle in the stack"));
+	if (stack_detect_cycle(repo, branch, parent)) {
+		ret = error(_("refusing to introduce a cycle in the stack"));
+		goto out;
+	}
 
-	return stack_schema_write(repo, branch, parent, &parent_oid, "track");
+	ret = stack_schema_write(repo, branch, parent, &parent_oid, "track");
+out:
+	free(branch_buf);
+	return ret;
 }
 
 static int stack_untrack(int argc, const char **argv, const char *prefix,
@@ -567,8 +586,10 @@ static int stack_untrack(int argc, const char **argv, const char *prefix,
 		N_("git stack untrack [--force] [<branch>]"),
 		NULL,
 	};
+	char *branch_buf = NULL;
 	const char *branch;
 	struct child_check_ctx ctx = { .repo = repo };
+	int ret;
 
 	argc = parse_options(argc, argv, prefix, opts, usage, 0);
 	if (argc > 1)
@@ -577,21 +598,27 @@ static int stack_untrack(int argc, const char **argv, const char *prefix,
 	if (argc == 1)
 		branch = argv[0];
 	else {
-		branch = current_branch_name(repo);
-		if (!branch)
+		branch_buf = current_branch_name(repo);
+		if (!branch_buf)
 			return error(_("could not determine current branch"));
+		branch = branch_buf;
 	}
 
 	if (!force) {
 		ctx.target = branch;
 		stack_for_each_tracked_branch(repo, child_check_cb, &ctx);
-		if (ctx.count)
-			return error(_("refusing to untrack '%s' while %d "
+		if (ctx.count) {
+			ret = error(_("refusing to untrack '%s' while %d "
 				      "children still reference it; pass "
 				      "--force to override"), branch, ctx.count);
+			goto out;
+		}
 	}
 
-	return stack_schema_clear(repo, branch, "untrack");
+	ret = stack_schema_clear(repo, branch, "untrack");
+out:
+	free(branch_buf);
+	return ret;
 }
 /* ------------------------------------------------------------------ */
 /* C10: parent                                                         */
@@ -610,6 +637,7 @@ static int stack_parent(int argc, const char **argv, const char *prefix,
 		N_("git stack parent [--porcelain] [<branch>]"),
 		NULL,
 	};
+	char *branch_buf = NULL;
 	const char *branch;
 	char *parent = NULL;
 	int ret = 0;
@@ -621,9 +649,10 @@ static int stack_parent(int argc, const char **argv, const char *prefix,
 	if (argc == 1)
 		branch = argv[0];
 	else {
-		branch = current_branch_name(repo);
-		if (!branch)
+		branch_buf = current_branch_name(repo);
+		if (!branch_buf)
 			return error(_("could not determine current branch"));
+		branch = branch_buf;
 	}
 
 	if (stack_schema_read_parent(repo, branch, &parent) || !parent) {
@@ -638,6 +667,7 @@ static int stack_parent(int argc, const char **argv, const char *prefix,
 
 out:
 	free(parent);
+	free(branch_buf);
 	return ret;
 }
 
@@ -675,6 +705,7 @@ static int stack_children(int argc, const char **argv, const char *prefix,
 		N_("git stack children [--porcelain] [<branch>]"),
 		NULL,
 	};
+	char *branch_buf = NULL;
 	const char *branch;
 	struct string_list kids = STRING_LIST_INIT_DUP;
 	struct children_ctx ctx;
@@ -687,9 +718,10 @@ static int stack_children(int argc, const char **argv, const char *prefix,
 	if (argc == 1)
 		branch = argv[0];
 	else {
-		branch = current_branch_name(repo);
-		if (!branch)
+		branch_buf = current_branch_name(repo);
+		if (!branch_buf)
 			return error(_("could not determine current branch"));
+		branch = branch_buf;
 	}
 
 	ctx.repo = repo;
@@ -704,6 +736,7 @@ static int stack_children(int argc, const char **argv, const char *prefix,
 			puts(kids.items[i].string);
 	}
 	string_list_clear(&kids, 0);
+	free(branch_buf);
 	return 0;
 }
 
@@ -720,7 +753,7 @@ static int stack_create(int argc, const char **argv, const char *prefix,
 		NULL,
 	};
 	const char *name;
-	const char *current;
+	char *current = NULL;
 	struct strbuf err = STRBUF_INIT;
 	struct strbuf new_heads = STRBUF_INIT;
 	struct strbuf new_stack = STRBUF_INIT;
@@ -738,8 +771,10 @@ static int stack_create(int argc, const char **argv, const char *prefix,
 	current = current_branch_name(repo);
 	if (!current)
 		return error(_("could not determine current branch"));
-	if (!strcmp(current, name))
-		return error(_("branch '%s' is the current branch"), name);
+	if (!strcmp(current, name)) {
+		ret = error(_("branch '%s' is the current branch"), name);
+		goto out;
+	}
 
 	if (refs_read_ref(get_main_ref_store(repo), "HEAD", &head_oid))
 		return error(_("could not resolve HEAD"));
@@ -821,6 +856,7 @@ static int stack_create(int argc, const char **argv, const char *prefix,
 out:
 	if (tx)
 		ref_transaction_free(tx);
+	free(current);
 	strbuf_release(&err);
 	strbuf_release(&new_heads);
 	strbuf_release(&new_stack);
@@ -836,7 +872,74 @@ STACK_STUB(stack_move, "move")
 STACK_STUB(stack_reorder, "reorder")
 STACK_STUB(stack_restack, "restack")
 STACK_STUB(stack_delete, "delete")
-STACK_STUB(stack_pop, "pop")
+/* ------------------------------------------------------------------ */
+/* C16: pop                                                            */
+/* ------------------------------------------------------------------ */
+
+static int stack_pop(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack pop"),
+		NULL,
+	};
+	char *current = NULL;
+	char *parent = NULL;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf heads_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	current = current_branch_name(repo);
+	if (!current)
+		return error(_("could not determine current branch"));
+	if (stack_schema_read_parent(repo, current, &parent) || !parent) {
+		ret = error(_("branch '%s' has no recorded stack parent"), current);
+		goto out;
+	}
+
+	if (stack_switch_worktree(repo, parent)) {
+		ret = 1;
+		goto out;
+	}
+
+	strbuf_addf(&heads_ref, "refs/heads/%s", current);
+	stack_reflog_msg(&msg, "pop", current);
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_delete(tx, heads_ref.buf, NULL, NULL, 0,
+				   msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	/*
+	 * stack_schema_clear deletes refs/stack/<current> and clears
+	 * branch.<current>.stackParent. It tolerates a missing ref so the
+	 * caller doesn't need a pre-check.
+	 */
+	stack_schema_clear(repo, current, "pop");
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(parent);
+	free(current);
+	strbuf_release(&err);
+	strbuf_release(&heads_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&msg);
+	return ret;
+}
 STACK_STUB(stack_rename, "rename")
 STACK_STUB(stack_prune_merged, "prune-merged")
 STACK_STUB(stack_continue, "continue")
