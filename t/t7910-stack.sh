@@ -49,7 +49,7 @@ SUBCOMMANDS="init track untrack parent children create modify squash
 for sub in $SUBCOMMANDS
 do
 	case $sub in
-	init|track|untrack)
+	init|track|untrack|parent|children)
 		# implemented; the stub test no longer applies.
 		continue ;;
 	esac
@@ -258,6 +258,90 @@ test_expect_success 'untrack reconciles a config-only half-write' '
 		# the dangling config.
 		git stack untrack child &&
 		test_must_fail git config --local --get branch.child.stackParent
+	)
+'
+
+# -------------------------------------------------------------------
+# parent / children (C9 tests / C10 / C11 implementations)
+# -------------------------------------------------------------------
+
+setup_linear_4 () {
+	git init "$1" &&
+	(
+		cd "$1" &&
+		test_commit base &&
+		git stack init &&
+		for b in A B C D
+		do
+			prev=main &&
+			case $b in
+			B) prev=A ;;
+			C) prev=B ;;
+			D) prev=C ;;
+			esac &&
+			git branch "$b" "$prev" &&
+			git stack track "$b" --parent "$prev" || return 1
+		done
+	)
+}
+
+test_expect_success 'parent prints the recorded parent' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		test "$(git stack parent B)" = A &&
+		test "$(git stack parent A)" = main
+	)
+'
+
+test_expect_success 'parent on untracked branch exits 1' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		test_expect_code 1 git stack parent main
+	)
+'
+
+test_expect_success 'parent --porcelain emits tab-separated record' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		git stack parent --porcelain B >out &&
+		printf "%s\t%s\n" B A >expected &&
+		test_cmp expected out
+	)
+'
+
+test_expect_success 'children lists names sorted' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git branch x &&
+		git branch y &&
+		git branch z &&
+		git stack track x --parent main &&
+		git stack track y --parent main &&
+		git stack track z --parent main &&
+		git stack children main >out &&
+		printf "x\ny\nz\n" >expected &&
+		test_cmp expected out
+	)
+'
+
+test_expect_success 'children --porcelain emits one record per child' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		git stack children A --porcelain >out &&
+		printf "A\tB\n" >expected &&
+		test_cmp expected out
 	)
 '
 
