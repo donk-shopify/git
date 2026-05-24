@@ -7,15 +7,11 @@ export GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME
 
 . ./test-lib.sh
 
-# Builds:
-#   main: O -- M  (M is the trunk-only commit added after the stack)
-#               \
-#                A1 -- A2 (A)
-#                       \
-#                        B1 -- B2 (B)
-#                               \
-#                                C1 (C)
-setup_linear_stack () {
+# Builds (commits flow left-to-right inside each branch):
+#   main : base
+#   A    : base <- a1
+#   B    : base <- a1 <- b1
+setup_two_branch_stack () {
 	git init "$1" &&
 	(
 		cd "$1" &&
@@ -23,26 +19,74 @@ setup_linear_stack () {
 		git stack init &&
 		git stack create A &&
 		test_commit a1 &&
-		test_commit a2 &&
 		git stack create B &&
-		test_commit b1 &&
-		test_commit b2 &&
-		git stack create C &&
-		test_commit c1
+		test_commit b1
 	)
 }
 
-# Placeholder test. C25 (modify) is the first commit to actually drive
-# stack_run_sequencer end-to-end through a public subcommand; until
-# then we assert the scaffolding compiled and the test file slot is
-# claimed.
-test_expect_success 'C23 driver scaffolding is in place' '
+# -------------------------------------------------------------------
+# modify (C24 tests / C25 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'modify --amend on a leaf branch rewrites HEAD' '
 	test_when_finished "rm -rf w" &&
-	setup_linear_stack w &&
+	git init w &&
 	(
 		cd w &&
-		git log --oneline >log &&
-		test_line_count -gt 1 log
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		echo touched >file &&
+		git add file &&
+		old_head=$(git rev-parse HEAD) &&
+		git stack modify &&
+		new_head=$(git rev-parse HEAD) &&
+		test "$new_head" != "$old_head" &&
+		# Parent of the rewritten commit is the same as the old
+		# HEAD's parent (i.e. trunk).
+		test "$(git rev-parse HEAD^)" = "$(git rev-parse main)"
+	)
+'
+
+test_expect_success 'modify -c on a leaf branch adds a commit' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		test_commit a1 &&
+		old_head=$(git rev-parse HEAD) &&
+		echo new >new.t &&
+		git add new.t &&
+		git stack modify -c -m "added" &&
+		new_head=$(git rev-parse HEAD) &&
+		test "$new_head" != "$old_head" &&
+		test "$(git rev-parse HEAD^)" = "$old_head"
+	)
+'
+
+test_expect_success 'modify --amend replays a single descendant via the sequencer' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_stack w &&
+	(
+		cd w &&
+		git switch A &&
+		echo amend >>a1.t &&
+		git add a1.t &&
+		old_B=$(git rev-parse B) &&
+		git stack modify &&
+		new_A=$(git rev-parse refs/heads/A) &&
+		new_B=$(git rev-parse refs/heads/B) &&
+		# A was amended; HEAD points at the new tip.
+		test "$new_A" = "$(git rev-parse HEAD)" &&
+		# B was replayed onto the new A, so its tip changed.
+		test "$new_B" != "$old_B" &&
+		# B is still a descendant of A.
+		test "$(git rev-parse refs/heads/B^)" = "$new_A" &&
+		# refs/stack/B advanced to the new A tip.
+		test "$(git rev-parse refs/stack/B)" = "$new_A"
 	)
 '
 
