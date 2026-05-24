@@ -702,6 +702,14 @@ static int stack_restack_children(struct repository *repo,
 		if (!child_parent || strcmp(child_parent, parent_branch))
 			continue;
 
+		/*
+		 * Skip frozen children per the operating-rule
+		 * 'restack consults the freeze gate but SKIPS frozen
+		 *  branches instead of dying.'
+		 */
+		if (stack_is_frozen(repo, child))
+			continue;
+
 		strbuf_addf(&base_ref, "%s%s", STACK_REF_PREFIX, child);
 		if (refs_read_ref(get_main_ref_store(repo), base_ref.buf,
 				  &child_base)) {
@@ -4114,13 +4122,364 @@ out:
 STACK_STUB(stack_continue, "continue")
 STACK_STUB(stack_abort, "abort")
 STACK_STUB(stack_undo, "undo")
-STACK_STUB(stack_freeze, "freeze")
-STACK_STUB(stack_unfreeze, "unfreeze")
-STACK_STUB(stack_checkout, "checkout")
-STACK_STUB(stack_up, "up")
-STACK_STUB(stack_down, "down")
-STACK_STUB(stack_top, "top")
-STACK_STUB(stack_bottom, "bottom")
+/* ------------------------------------------------------------------ */
+/* C57: freeze / unfreeze                                              */
+/* ------------------------------------------------------------------ */
+
+static int stack_set_frozen(struct repository *repo, const char *branch,
+			    int frozen)
+{
+	char *cfg_file = repo_git_path(repo, "config");
+	char *key = xstrfmt("stack.frozen.%s", branch);
+	int ret;
+	ret = repo_config_set_in_file_gently(repo, cfg_file, key, NULL,
+					     frozen ? "true" : NULL);
+	free(key);
+	free(cfg_file);
+	if (ret < 0)
+		return error(_("failed to update stack.frozen.%s"), branch);
+	return 0;
+}
+
+static int stack_freeze(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack freeze [<branch>]"),
+		NULL,
+	};
+	char *branch = NULL;
+	int ret;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	if (argc > 2)
+		usage_with_options(usage, opts);
+	if (argc == 2)
+		branch = xstrdup(argv[1]);
+	else
+		branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine branch"));
+	ret = stack_set_frozen(repo, branch, 1);
+	free(branch);
+	return ret;
+}
+
+static int stack_unfreeze(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack unfreeze [<branch>]"),
+		NULL,
+	};
+	char *branch = NULL;
+	int ret;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	if (argc > 2)
+		usage_with_options(usage, opts);
+	if (argc == 2)
+		branch = xstrdup(argv[1]);
+	else
+		branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine branch"));
+	ret = stack_set_frozen(repo, branch, 0);
+	free(branch);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* C59: checkout                                                       */
+/* ------------------------------------------------------------------ */
+
+struct checkout_list_ctx {
+	struct string_list *out;
+};
+
+static int checkout_list_cb(const char *branch, void *data)
+{
+	struct checkout_list_ctx *c = data;
+	string_list_append(c->out, branch);
+	return 0;
+}
+
+static int stack_checkout(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("emit tab-separated candidate list")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack checkout [<branch>] [--porcelain]"),
+		NULL,
+	};
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+
+	if (argc == 2)
+		return stack_switch_worktree(repo, argv[1]);
+
+	if (porcelain) {
+		struct string_list list = STRING_LIST_INIT_DUP;
+		struct checkout_list_ctx ctx = { .out = &list };
+		int i;
+		stack_for_each_tracked_branch(repo, checkout_list_cb, &ctx);
+		string_list_sort(&list);
+		for (i = 0; i < list.nr; i++)
+			puts(list.items[i].string);
+		string_list_clear(&list, 0);
+		return 0;
+	}
+
+	ret = error(_("ambiguous; specify a branch or use --porcelain to "
+		      "list candidates"));
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* C61-C63: up / down / top / bottom                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Collect direct children of `branch` from the graph snapshot.
+ */
+static int collect_children(struct repository *repo, const char *branch,
+			    struct string_list *out)
+{
+	struct stack_graph g;
+	int i;
+	stack_graph_init(&g);
+	stack_graph_snapshot(repo, &g);
+	for (i = 0; i < g.branches.nr; i++) {
+		const char *c = g.branches.items[i].string;
+		const char *cp = strmap_get(&g.parent_of, c);
+		if (cp && !strcmp(cp, branch))
+			string_list_append(out, c);
+	}
+	stack_graph_clear(&g);
+	string_list_sort(out);
+	return 0;
+}
+
+static int stack_up(int argc, const char **argv, const char *prefix,
+		    struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("emit tab-separated output")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack up [<n>] [--porcelain]"),
+		NULL,
+	};
+	char *branch = NULL;
+	int hops = 1;
+	int i;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	if (argc > 2)
+		usage_with_options(usage, opts);
+	if (argc == 2)
+		hops = atoi(argv[1]);
+	if (hops < 1) {
+		ret = error(_("hop count must be >= 1"));
+		goto out;
+	}
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	for (i = 0; i < hops; i++) {
+		struct string_list kids = STRING_LIST_INIT_DUP;
+		collect_children(repo, branch, &kids);
+		if (kids.nr == 0) {
+			string_list_clear(&kids, 0);
+			ret = error(_("'%s' has no children"), branch);
+			goto out;
+		}
+		if (kids.nr > 1) {
+			if (porcelain) {
+				int j;
+				for (j = 0; j < kids.nr; j++)
+					puts(kids.items[j].string);
+				string_list_clear(&kids, 0);
+				goto out;
+			}
+			string_list_clear(&kids, 0);
+			ret = error(_("ambiguous: '%s' has multiple children; "
+				      "use --porcelain to list candidates"),
+				    branch);
+			goto out;
+		}
+		free(branch);
+		branch = xstrdup(kids.items[0].string);
+		string_list_clear(&kids, 0);
+	}
+	if (porcelain)
+		puts(branch);
+	else
+		ret = stack_switch_worktree(repo, branch);
+out:
+	free(branch);
+	return ret;
+}
+
+static int stack_down(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("emit tab-separated output")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack down [<n>] [--porcelain]"),
+		NULL,
+	};
+	char *branch = NULL;
+	int hops = 1;
+	int i;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	if (argc > 2)
+		usage_with_options(usage, opts);
+	if (argc == 2)
+		hops = atoi(argv[1]);
+	if (hops < 1) {
+		ret = error(_("hop count must be >= 1"));
+		goto out;
+	}
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	for (i = 0; i < hops; i++) {
+		char *p = NULL;
+		struct strbuf sref = STRBUF_INIT;
+		struct object_id soid;
+		if (stack_schema_read_parent(repo, branch, &p) || !p) {
+			free(p);
+			break; /* no more parents; saturate */
+		}
+		/* Stop if the parent is not a tracked stack branch (e.g.
+		 * the trunk). down saturates at the stack boundary. */
+		strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, p);
+		if (refs_read_ref(get_main_ref_store(repo), sref.buf,
+				  &soid)) {
+			strbuf_release(&sref);
+			free(p);
+			break;
+		}
+		strbuf_release(&sref);
+		free(branch);
+		branch = p;
+	}
+	if (porcelain)
+		puts(branch);
+	else
+		ret = stack_switch_worktree(repo, branch);
+out:
+	free(branch);
+	return ret;
+}
+
+static int stack_top(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("emit tab-separated output")),
+		OPT_END(),
+	};
+	const char * const usage[] = { N_("git stack top [--porcelain]"), NULL };
+	char *branch = NULL;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	while (1) {
+		struct string_list kids = STRING_LIST_INIT_DUP;
+		collect_children(repo, branch, &kids);
+		if (kids.nr == 0) {
+			string_list_clear(&kids, 0);
+			break;
+		}
+		if (kids.nr > 1) {
+			string_list_clear(&kids, 0);
+			ret = error(_("ambiguous: stack branches above '%s'"),
+				    branch);
+			goto out;
+		}
+		free(branch);
+		branch = xstrdup(kids.items[0].string);
+		string_list_clear(&kids, 0);
+	}
+	if (porcelain)
+		puts(branch);
+	else
+		ret = stack_switch_worktree(repo, branch);
+out:
+	free(branch);
+	return ret;
+}
+
+static int stack_bottom(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("emit tab-separated output")),
+		OPT_END(),
+	};
+	const char * const usage[] = { N_("git stack bottom [--porcelain]"), NULL };
+	char *branch = NULL;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	while (1) {
+		char *p = NULL;
+		struct strbuf sref = STRBUF_INIT;
+		struct object_id soid;
+		if (stack_schema_read_parent(repo, branch, &p) || !p) {
+			free(p);
+			break;
+		}
+		/* Stop if parent is the trunk (not a tracked branch). */
+		strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, p);
+		if (refs_read_ref(get_main_ref_store(repo), sref.buf,
+				  &soid)) {
+			strbuf_release(&sref);
+			free(p);
+			break;
+		}
+		strbuf_release(&sref);
+		free(branch);
+		branch = p;
+	}
+	if (porcelain)
+		puts(branch);
+	else
+		ret = stack_switch_worktree(repo, branch);
+	free(branch);
+	return ret;
+}
 
 int cmd_stack(int argc,
 	      const char **argv,

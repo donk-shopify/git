@@ -379,12 +379,40 @@ driver, which lands in C23 of the implementation plan; until then,
 'undo'::
 	Roll back the last stack mutation by walking the reflog.
 
-'freeze' / 'unfreeze'::
-	Mark a branch immutable / mutable to stack-rewriting
-	subcommands.
+'freeze' [<branch>]::
+	Set `stack.frozen.<branch>` = `true` (defaults to the current
+	branch). Commit-replaying and structure-changing mutators
+	(modify, squash, fold, split, move, reorder) refuse to run on
+	a frozen branch. `restack` instead SKIPS frozen descendants
+	without dying, per research \xc2\xa74 'freeze'.
 
-'checkout', 'up', 'down', 'top', 'bottom'::
-	Move HEAD along the structure.
+'unfreeze' [<branch>]::
+	Clear `stack.frozen.<branch>`.
+
+'checkout' [<branch>] [--porcelain]::
+	Switch HEAD to a named stack branch (uses
+	`stack_switch_worktree`). With no argument, refuses with an
+	"ambiguous" message; `--porcelain` instead emits every
+	tracked branch on its own line so external tools can layer
+	interactive selection on top.
+
+'up' [<n>] [--porcelain]::
+	Walk HEAD `<n>` hops up the stack (default 1). Each hop
+	requires a unique child; a diamond is ambiguous and refuses.
+	`--porcelain` on ambiguity emits the candidate list.
+
+'down' [<n>] [--porcelain]::
+	Walk HEAD `<n>` hops down the stack (default 1). Saturates
+	at the stack boundary: if the next parent is not a tracked
+	branch (the trunk), the walk stops there without error.
+
+'top' [--porcelain]::
+	Walk to the deepest descendant in the current chain. Refuses
+	on a diamond subtree.
+
+'bottom' [--porcelain]::
+	Walk to the topmost trunk-rooted ancestor (the branch whose
+	stackparent is not itself tracked).
 
 
 CONFIGURATION
