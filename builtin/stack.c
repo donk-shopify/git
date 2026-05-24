@@ -2,10 +2,15 @@
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
 #include "builtin.h"
+#include "abspath.h"
 #include "cache-tree.h"
 #include "commit-reach.h"
 #include "commit.h"
 #include "config.h"
+#include "dir.h"
+#include "replay.h"
+#include "sequencer.h"
+#include "strvec.h"
 #include "gettext.h"
 #include "hex.h"
 #include "object-name.h"
@@ -336,6 +341,266 @@ static int stack_assert_not_frozen(struct repository *repo, const char *branch)
 	return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* C23: sequencer driver helper                                       */
+/* ------------------------------------------------------------------ */
+
+static int resolve_branch_tip(struct repository *repo, const char *branch,
+			      struct object_id *oid);
+
+/*
+ * One sequencer invocation. Marked rolling: later commits (C32 adds
+ * manual-todo emission, C49 plans richer state) extend this struct
+ * without re-shaping it. Earlier consumers tolerate added fields via
+ * designated initialisers.
+ */
+struct stack_sequencer_run {
+	struct commit *onto;		/* target tip */
+	const char *onto_name;		/* human label, e.g. branch name */
+	struct object_id base;		/* exclusive lower bound */
+	struct object_id leaf;		/* inclusive upper bound */
+	const char *head_name;		/* refs/heads/<leaf> */
+	int update_refs;		/* pass to complete_action */
+	const char *op_name;		/* used in plan-file path and reflog */
+};
+
+static const char *stack_rebase_dir(struct repository *repo)
+{
+	static char *cached;
+	if (!cached)
+		cached = repo_git_path(repo, "rebase-merge");
+	return cached;
+}
+
+static int stack_run_sequencer(struct repository *repo,
+			       const struct stack_sequencer_run *run)
+{
+	struct replay_opts replay = REPLAY_OPTS_INIT;
+	struct todo_list todo_list = TODO_LIST_INIT;
+	struct strvec script_args = STRVEC_INIT;
+	char *revisions = NULL;
+	char *shortrev = NULL;
+	struct string_list commands = STRING_LIST_INIT_DUP;
+	unsigned flags = TODO_LIST_ABBREVIATE_CMDS;
+	int ret = 0;
+	const char *merge_dir;
+	struct strbuf path = STRBUF_INIT;
+
+	replay.action = REPLAY_INTERACTIVE_REBASE;
+	replay.allow_ff = 1;
+	replay.allow_empty = 1;
+	replay.quiet = 1;
+	sequencer_init_config(&replay);
+	free(replay.reflog_action);
+	replay.reflog_action = xstrfmt("stack(%s)", run->op_name);
+
+	revisions = xstrfmt("%s..%s",
+			    oid_to_hex(&run->base),
+			    oid_to_hex(&run->leaf));
+	shortrev = xstrdup(revisions);
+
+	merge_dir = stack_rebase_dir(repo);
+	if (!is_directory(merge_dir) &&
+	    safe_create_dir_in_gitdir(repo, merge_dir)) {
+		ret = error_errno(_("could not create %s"), merge_dir);
+		goto out;
+	}
+	refs_delete_reflog(get_main_ref_store(repo), "REBASE_HEAD");
+	strbuf_addf(&path, "%s/interactive", merge_dir);
+	write_file(path.buf, "%s", "");
+	strbuf_release(&path);
+
+	if (write_basic_state(&replay, run->head_name, run->onto, &run->leaf)) {
+		ret = error(_("could not write rebase state"));
+		goto out;
+	}
+
+	strvec_pushl(&script_args, "", revisions, NULL);
+	if (sequencer_make_script(repo, &todo_list.buf, &script_args, flags)) {
+		ret = error(_("could not generate todo list for restack"));
+		goto out;
+	}
+
+	discard_index(repo->index);
+	if (todo_list_parse_insn_buffer(repo, &replay, todo_list.buf.buf,
+					&todo_list)) {
+		ret = error(_("unusable todo list"));
+		goto out;
+	}
+
+	ret = complete_action(repo, &replay, flags,
+			      shortrev, run->onto_name, run->onto,
+			      &run->leaf, &commands,
+			      0 /*autosquash*/, run->update_refs,
+			      &todo_list);
+
+out:
+	replay_opts_release(&replay);
+	todo_list_release(&todo_list);
+	strvec_clear(&script_args);
+	string_list_clear(&commands, 0);
+	free(revisions);
+	free(shortrev);
+	return ret;
+}
+
+/*
+ * Find the leaf of a stack chain whose root is `start`. Walks children
+ * recursively, returning the unique deepest descendant. Returns NULL if
+ * the subtree branches into multiple leaves (diamond stacks need
+ * one-rebase-per-leaf handling that the caller is responsible for).
+ */
+struct find_leaf_ctx {
+	struct repository *repo;
+	const char *root;
+	char *leaf;		/* xstrdup'd */
+	int ambiguous;
+};
+
+static int find_leaf_walk_cb(const char *branch, void *data);
+
+static int find_leaf_walk(struct repository *repo, const char *node,
+			  struct find_leaf_ctx *ctx)
+{
+	struct find_leaf_ctx local = { .repo = repo, .root = node };
+	stack_for_each_tracked_branch(repo, find_leaf_walk_cb, &local);
+	if (local.ambiguous) {
+		ctx->ambiguous = 1;
+		free(local.leaf);
+		return 0;
+	}
+	if (!local.leaf) {
+		/* node has no children -- it's the leaf */
+		if (ctx->leaf)
+			ctx->ambiguous = 1;
+		else
+			ctx->leaf = xstrdup(node);
+		return 0;
+	}
+	find_leaf_walk(repo, local.leaf, ctx);
+	free(local.leaf);
+	return 0;
+}
+
+static int find_leaf_walk_cb(const char *branch, void *data)
+{
+	struct find_leaf_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
+	    !strcmp(p, c->root)) {
+		if (c->leaf)
+			c->ambiguous = 1;
+		else
+			c->leaf = xstrdup(branch);
+	}
+	free(p);
+	return 0;
+}
+
+/*
+ * Replay every descendant of `parent_branch` onto its current tip.
+ * Closes the C20/C22 TODO. For each direct child, walks to a leaf and
+ * runs the sequencer once over <old-base>..<leaf-tip>. With
+ * update_refs=1 plus the research \xc2\xa73.2 patch, every intermediate
+ * `refs/heads/` and `refs/stack/` ref in range advances in lockstep.
+ */
+MAYBE_UNUSED
+static int stack_restack_children(struct repository *repo,
+				  const char *parent_branch)
+{
+	struct stack_graph graph;
+	struct object_id parent_tip;
+	struct commit *onto_commit;
+	int ret = 0;
+	int i;
+	struct strbuf head_name = STRBUF_INIT;
+
+	if (resolve_branch_tip(repo, parent_branch, &parent_tip))
+		return error(_("could not resolve '%s'"), parent_branch);
+	onto_commit = lookup_commit_reference(repo, &parent_tip);
+	if (!onto_commit)
+		return error(_("could not look up '%s' commit"), parent_branch);
+
+	stack_graph_init(&graph);
+	stack_graph_snapshot(repo, &graph);
+
+	for (i = 0; i < graph.branches.nr; i++) {
+		const char *child = graph.branches.items[i].string;
+		const char *child_parent;
+		struct object_id child_base, child_tip;
+		struct find_leaf_ctx leaf_ctx = { .repo = repo,
+						 .root = child };
+		const char *leaf_name;
+		struct stack_sequencer_run run = { 0 };
+		struct strbuf base_ref = STRBUF_INIT;
+
+		child_parent = strmap_get(&graph.parent_of, child);
+		if (!child_parent || strcmp(child_parent, parent_branch))
+			continue;
+
+		strbuf_addf(&base_ref, "%s%s", STACK_REF_PREFIX, child);
+		if (refs_read_ref(get_main_ref_store(repo), base_ref.buf,
+				  &child_base)) {
+			strbuf_release(&base_ref);
+			ret = error(_("missing base anchor for '%s'"), child);
+			goto out;
+		}
+		strbuf_release(&base_ref);
+
+		/* Find the leaf of child's subtree. */
+		find_leaf_walk(repo, child, &leaf_ctx);
+		if (leaf_ctx.ambiguous) {
+			free(leaf_ctx.leaf);
+			ret = error(_("branch '%s' has a diamond subtree; "
+				      "restack one leaf at a time"), child);
+			goto out;
+		}
+		leaf_name = leaf_ctx.leaf ? leaf_ctx.leaf : child;
+		if (resolve_branch_tip(repo, leaf_name, &child_tip)) {
+			free(leaf_ctx.leaf);
+			ret = error(_("could not resolve leaf '%s'"), leaf_name);
+			goto out;
+		}
+
+		strbuf_reset(&head_name);
+		strbuf_addf(&head_name, "refs/heads/%s", leaf_name);
+
+		run.onto = onto_commit;
+		run.onto_name = parent_branch;
+		run.base = child_base;
+		run.leaf = child_tip;
+		run.head_name = head_name.buf;
+		run.update_refs = 1;
+		run.op_name = "restack-children";
+
+		if (stack_run_sequencer(repo, &run)) {
+			free(leaf_ctx.leaf);
+			ret = error(_("restack of '%s' chain failed"), child);
+			goto out;
+		}
+
+		/* Post-success: advance refs/stack/<child> to parent's tip. */
+		{
+			struct strbuf msg = STRBUF_INIT;
+			struct strbuf cref = STRBUF_INIT;
+			stack_reflog_msg(&msg, "restack", child);
+			strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX, child);
+			refs_update_ref(get_main_ref_store(repo), msg.buf,
+					cref.buf, &parent_tip, NULL,
+					0, UPDATE_REFS_DIE_ON_ERR);
+			strbuf_release(&msg);
+			strbuf_release(&cref);
+		}
+
+		free(leaf_ctx.leaf);
+	}
+
+out:
+	stack_graph_clear(&graph);
+	strbuf_release(&head_name);
+	return ret;
+}
+
 /*
  * The full subcommand surface (research \xc2\xa73.4). Every subcommand from C2
  * onward lands in this table with a stub body; later commits replace the
@@ -489,18 +754,6 @@ static char *current_branch_name(struct repository *repo)
 	return NULL;
 }
 
-static int resolve_branch_tip(struct repository *repo, const char *branch,
-			      struct object_id *oid)
-{
-	struct strbuf full = STRBUF_INIT;
-	int ret;
-
-	strbuf_addf(&full, "refs/heads/%s", branch);
-	ret = refs_read_ref(get_main_ref_store(repo), full.buf, oid);
-	strbuf_release(&full);
-	return ret;
-}
-
 struct child_check_ctx {
 	const char *target;
 	struct repository *repo;
@@ -518,6 +771,18 @@ static int child_check_cb(const char *branch, void *data)
 	}
 	free(p);
 	return 0;
+}
+
+static int resolve_branch_tip(struct repository *repo, const char *branch,
+			      struct object_id *oid)
+{
+	struct strbuf full = STRBUF_INIT;
+	int ret;
+
+	strbuf_addf(&full, "refs/heads/%s", branch);
+	ret = refs_read_ref(get_main_ref_store(repo), full.buf, oid);
+	strbuf_release(&full);
+	return ret;
 }
 
 static int stack_track(int argc, const char **argv, const char *prefix,
