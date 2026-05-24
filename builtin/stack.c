@@ -940,7 +940,183 @@ out:
 	strbuf_release(&msg);
 	return ret;
 }
-STACK_STUB(stack_rename, "rename")
+/* ------------------------------------------------------------------ */
+/* C18: rename                                                         */
+/* ------------------------------------------------------------------ */
+
+struct rename_child_ctx {
+	struct repository *repo;
+	const char *old_name;
+	const char *new_name;
+	struct string_list *children_to_rewrite;
+};
+
+static int rename_collect_children_cb(const char *branch, void *data)
+{
+	struct rename_child_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
+	    !strcmp(p, c->old_name))
+		string_list_insert(c->children_to_rewrite, branch);
+	free(p);
+	return 0;
+}
+
+static int stack_rename(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack rename <newname>"),
+		NULL,
+	};
+	const char *new_name;
+	char *old_name = NULL;
+	char *own_parent = NULL;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf old_heads = STRBUF_INIT;
+	struct strbuf new_heads = STRBUF_INIT;
+	struct strbuf old_stack = STRBUF_INIT;
+	struct strbuf new_stack = STRBUF_INIT;
+	struct object_id head_oid, base_oid;
+	int have_base = 0;
+	struct ref_transaction *tx = NULL;
+	struct string_list children = STRING_LIST_INIT_DUP;
+	struct rename_child_ctx child_ctx;
+	int ret = 0;
+	int i;
+	char *cfg_file = NULL;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	new_name = argv[0];
+
+	old_name = current_branch_name(repo);
+	if (!old_name)
+		return error(_("could not determine current branch"));
+	if (!strcmp(old_name, new_name)) {
+		ret = error(_("new name is the same as the current branch"));
+		goto out;
+	}
+
+	stack_schema_read_parent(repo, old_name, &own_parent); /* may be NULL */
+
+	strbuf_addf(&old_heads, "refs/heads/%s", old_name);
+	strbuf_addf(&new_heads, "refs/heads/%s", new_name);
+	strbuf_addf(&old_stack, "%s%s", STACK_REF_PREFIX, old_name);
+	strbuf_addf(&new_stack, "%s%s", STACK_REF_PREFIX, new_name);
+
+	if (refs_read_ref(get_main_ref_store(repo), old_heads.buf, &head_oid)) {
+		ret = error(_("could not read branch '%s'"), old_name);
+		goto out;
+	}
+	have_base = !refs_read_ref(get_main_ref_store(repo), old_stack.buf,
+				   &base_oid);
+
+	child_ctx.repo = repo;
+	child_ctx.old_name = old_name;
+	child_ctx.new_name = new_name;
+	child_ctx.children_to_rewrite = &children;
+	stack_for_each_tracked_branch(repo, rename_collect_children_cb,
+				      &child_ctx);
+
+	stack_reflog_msg(&msg, "rename", new_name);
+
+	/*
+	 * If HEAD points at the renamed branch, repoint HEAD at the new
+	 * name first so the subsequent delete of refs/heads/<old> does
+	 * not propagate to HEAD inside the rename transaction (the ref
+	 * backend rejects two updates that touch the same ref).
+	 */
+	{
+		int head_flags = 0;
+		const char *head_target = refs_resolve_ref_unsafe(
+			get_main_ref_store(repo), "HEAD",
+			RESOLVE_REF_NO_RECURSE, NULL, &head_flags);
+		if (head_target && (head_flags & REF_ISSYMREF) &&
+		    !strcmp(head_target, old_heads.buf)) {
+			if (refs_update_symref(get_main_ref_store(repo),
+					       "HEAD", new_heads.buf,
+					       msg.buf)) {
+				ret = error(_("could not move HEAD to '%s'"),
+					    new_name);
+				goto out;
+			}
+		}
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	if (ref_transaction_update(tx, new_heads.buf, &head_oid,
+				   null_oid(the_hash_algo), NULL, NULL,
+				   0, msg.buf, &err) ||
+	    ref_transaction_delete(tx, old_heads.buf, &head_oid, NULL,
+				   REF_NO_DEREF, msg.buf, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	if (have_base) {
+		if (ref_transaction_update(tx, new_stack.buf, &base_oid,
+					   null_oid(the_hash_algo), NULL, NULL,
+					   0, msg.buf, &err) ||
+		    ref_transaction_delete(tx, old_stack.buf, &base_oid,
+					   NULL, 0, msg.buf, &err)) {
+			ret = error("%s", err.buf);
+			goto out;
+		}
+	}
+
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	cfg_file = repo_git_path(repo, "config");
+
+	/* Move our own stackParent to the new name. */
+	if (own_parent) {
+		struct strbuf k_old = STRBUF_INIT, k_new = STRBUF_INIT;
+		strbuf_addf(&k_old, "branch.%s.stackparent", old_name);
+		strbuf_addf(&k_new, "branch.%s.stackparent", new_name);
+		repo_config_set_in_file_gently(repo, cfg_file, k_old.buf,
+					       NULL, NULL);
+		repo_config_set_in_file_gently(repo, cfg_file, k_new.buf,
+					       NULL, own_parent);
+		strbuf_release(&k_old);
+		strbuf_release(&k_new);
+	}
+
+	/* Rewrite every child's stackParent from old -> new. */
+	for (i = 0; i < children.nr; i++) {
+		struct strbuf k = STRBUF_INIT;
+		strbuf_addf(&k, "branch.%s.stackparent",
+			    children.items[i].string);
+		repo_config_set_in_file_gently(repo, cfg_file, k.buf,
+					       NULL, new_name);
+		strbuf_release(&k);
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	string_list_clear(&children, 0);
+	free(old_name);
+	free(own_parent);
+	free(cfg_file);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	strbuf_release(&old_heads);
+	strbuf_release(&new_heads);
+	strbuf_release(&old_stack);
+	strbuf_release(&new_stack);
+	return ret;
+}
 STACK_STUB(stack_prune_merged, "prune-merged")
 STACK_STUB(stack_continue, "continue")
 STACK_STUB(stack_abort, "abort")

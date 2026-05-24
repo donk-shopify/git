@@ -168,8 +168,13 @@ subcommand documents its column layout in its COMMANDS entry.
 	`branch.<current>.stackParent`. The worktree contents survive
 	the switch (reset_head() runs without RESET_HEAD_HARD).
 
-'rename'::
-	Rename the current branch and update every referrer.
+'rename' <newname>::
+	Rename the current branch to `<newname>`, rewriting
+	`refs/heads/<old>` -> `refs/heads/<newname>`, `refs/stack/<old>`
+	-> `refs/stack/<newname>`, every child's
+	`branch.<child>.stackParent`, and HEAD (if it pointed at the
+	renamed branch). The branch + base-anchor rewrites land in a
+	single ref transaction.
 
 'prune-merged'::
 	Delete branches that are ancestors of a given ref (defaults to
