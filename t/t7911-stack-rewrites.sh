@@ -36,15 +36,16 @@ test_expect_success 'modify --amend on a leaf branch rewrites HEAD' '
 		test_commit base &&
 		git stack init &&
 		git stack create feat &&
-		echo touched >file &&
-		git add file &&
+		test_commit a1 &&
+		echo touched >a1.t &&
+		git add a1.t &&
 		old_head=$(git rev-parse HEAD) &&
+		old_parent=$(git rev-parse HEAD^) &&
 		git stack modify &&
 		new_head=$(git rev-parse HEAD) &&
 		test "$new_head" != "$old_head" &&
-		# Parent of the rewritten commit is the same as the old
-		# HEAD's parent (i.e. trunk).
-		test "$(git rev-parse HEAD^)" = "$(git rev-parse main)"
+		# Parent of the rewritten commit equals the prior parent.
+		test "$(git rev-parse HEAD^)" = "$old_parent"
 	)
 '
 

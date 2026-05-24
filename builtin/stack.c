@@ -253,10 +253,25 @@ static int stack_switch_worktree(struct repository *repo, const char *target)
 {
 	struct strbuf full = STRBUF_INIT;
 	struct reset_head_opts opts = { 0 };
+	struct object_id target_oid;
 	int ret;
 
 	strbuf_addf(&full, "refs/heads/%s", target);
+	/*
+	 * reset_head() with `.branch` set but no `.oid` defaults the oid
+	 * to current HEAD and then writes that value to `.branch`. That is
+	 * fine when HEAD already equals the target branch's tip (e.g. just
+	 * after `git stack create`) but destructive when HEAD has drifted
+	 * (e.g. after the sequencer detached HEAD at a leaf during a
+	 * restack). Always read the target's current tip and pass it
+	 * through so the branch stays put and only HEAD moves.
+	 */
+	if (refs_read_ref(get_main_ref_store(repo), full.buf, &target_oid)) {
+		strbuf_release(&full);
+		return error(_("could not read '%s'"), full.buf);
+	}
 	opts.branch = full.buf;
+	opts.oid = &target_oid;
 	opts.default_reflog_action = "stack";
 	opts.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
 	ret = reset_head(repo, &opts);
@@ -331,7 +346,6 @@ static int stack_is_frozen(struct repository *repo, const char *branch)
 	return val;
 }
 
-MAYBE_UNUSED
 static int stack_assert_not_frozen(struct repository *repo, const char *branch)
 {
 	if (stack_is_frozen(repo, branch))
@@ -428,11 +442,30 @@ static int stack_run_sequencer(struct repository *repo,
 		goto out;
 	}
 
-	ret = complete_action(repo, &replay, flags,
-			      shortrev, run->onto_name, run->onto,
-			      &run->leaf, &commands,
-			      0 /*autosquash*/, run->update_refs,
-			      &todo_list);
+	/*
+	 * complete_action() unconditionally invokes the sequence editor on
+	 * the todo list. `git stack` never wants the user editing the todo;
+	 * the script we just built via sequencer_make_script (optionally
+	 * extended with update-ref commands by complete_action) IS the plan.
+	 * Force the sequence editor to a no-op for the duration of the call
+	 * so edit_todo_list() reads the file back unchanged.
+	 */
+	{
+		const char *saved_seq = getenv("GIT_SEQUENCE_EDITOR");
+		char *saved_seq_copy = saved_seq ? xstrdup(saved_seq) : NULL;
+		setenv("GIT_SEQUENCE_EDITOR", ":", 1);
+		ret = complete_action(repo, &replay, flags,
+				      shortrev, run->onto_name, run->onto,
+				      &run->leaf, &commands,
+				      0 /*autosquash*/, run->update_refs,
+				      &todo_list);
+		if (saved_seq_copy) {
+			setenv("GIT_SEQUENCE_EDITOR", saved_seq_copy, 1);
+			free(saved_seq_copy);
+		} else {
+			unsetenv("GIT_SEQUENCE_EDITOR");
+		}
+	}
 
 out:
 	replay_opts_release(&replay);
@@ -504,7 +537,6 @@ static int find_leaf_walk_cb(const char *branch, void *data)
  * update_refs=1 plus the research \xc2\xa73.2 patch, every intermediate
  * `refs/heads/` and `refs/stack/` ref in range advances in lockstep.
  */
-MAYBE_UNUSED
 static int stack_restack_children(struct repository *repo,
 				  const char *parent_branch)
 {
@@ -1129,7 +1161,154 @@ out:
 	strbuf_release(&msg);
 	return ret;
 }
-STACK_STUB(stack_modify, "modify")
+/* ------------------------------------------------------------------ */
+/* C25: modify                                                         */
+/* ------------------------------------------------------------------ */
+
+static int stack_modify(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int add_commit = 0;
+	const char *commit_msg = NULL;
+	struct option opts[] = {
+		OPT_BOOL('c', "commit", &add_commit,
+			 N_("add a new commit instead of amending HEAD")),
+		OPT_STRING('m', "message", &commit_msg, N_("msg"),
+			   N_("commit message")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack modify [-c] [-m <msg>]"),
+		NULL,
+	};
+	char *branch = NULL;
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct object_id head_oid, tree_oid, new_oid;
+	struct commit *head_commit;
+	struct commit_list *parents = NULL;
+	char *idx_path = NULL;
+	const char *message;
+	char *message_buf = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf, &head_oid)) {
+		ret = error(_("could not read HEAD branch ref"));
+		goto out;
+	}
+	head_commit = lookup_commit_reference(repo, &head_oid);
+	if (!head_commit) {
+		ret = error(_("could not look up HEAD commit"));
+		goto out;
+	}
+
+	repo_read_index(repo);
+	idx_path = repo_git_path(repo, "index");
+	if (write_index_as_tree(&tree_oid, repo->index, idx_path,
+				WRITE_TREE_SILENT, NULL)) {
+		ret = error(_("failed to write tree from index"));
+		goto out;
+	}
+
+	/* Choose the parent list for the new commit. */
+	if (add_commit) {
+		/* `modify -c`: HEAD becomes the parent. */
+		commit_list_insert(head_commit, &parents);
+	} else {
+		/* `modify` (amend): HEAD's parents become the parents. */
+		struct commit_list *p;
+		for (p = head_commit->parents; p; p = p->next)
+			commit_list_insert(p->item, &parents);
+	}
+
+	if (commit_msg) {
+		message = commit_msg;
+	} else {
+		/*
+		 * Reuse the existing commit message verbatim for amend.
+		 * repo_get_commit_buffer returns a borrowed pointer that
+		 * stays valid until repo_unuse_commit_buffer.
+		 */
+		const char *raw_msg = repo_get_commit_buffer(repo,
+							     head_commit,
+							     NULL);
+		if (raw_msg) {
+			const char *body = strstr(raw_msg, "\n\n");
+			if (body)
+				body += 2;
+			else
+				body = raw_msg;
+			message_buf = xstrdup(body);
+			message = message_buf;
+			repo_unuse_commit_buffer(repo, head_commit, raw_msg);
+		} else {
+			message = branch;
+		}
+	}
+
+	if (commit_tree_extended(message, strlen(message), &tree_oid,
+				 parents, &new_oid, NULL, NULL, NULL, NULL)) {
+		ret = error(_("failed to create commit"));
+		goto out;
+	}
+
+	stack_reflog_msg(&msg, add_commit ? "modify(-c)" : "modify", branch);
+	if (refs_update_ref(get_main_ref_store(repo), msg.buf, head_ref.buf,
+			    &new_oid, &head_oid, 0, UPDATE_REFS_DIE_ON_ERR)) {
+		ret = 1;
+		goto out;
+	}
+
+	/* Refresh HEAD's worktree to the rewritten tip. */
+	{
+		struct reset_head_opts rh = { 0 };
+		rh.oid = &new_oid;
+		rh.default_reflog_action = "stack";
+		rh.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		if (reset_head(repo, &rh)) {
+			ret = error(_("failed to refresh worktree"));
+			goto out;
+		}
+	}
+
+	/* Replay descendants onto the rewritten tip via C23's driver. */
+	if (stack_restack_children(repo, branch)) {
+		ret = 1;
+	} else {
+		/*
+		 * The sequencer leaves HEAD on the leaf branch it replayed
+		 * onto. Restore HEAD to the branch the user actually modified
+		 * so `git stack modify` is observably a no-op on HEAD beyond
+		 * advancing the current branch's tip.
+		 */
+		if (stack_switch_worktree(repo, branch))
+			ret = error(_("failed to restore HEAD to '%s'"),
+				    branch);
+	}
+
+out:
+	free_commit_list(parents);
+	free(branch);
+	free(idx_path);
+	free(message_buf);
+	strbuf_release(&head_ref);
+	strbuf_release(&msg);
+	return ret;
+}
 STACK_STUB(stack_squash, "squash")
 STACK_STUB(stack_fold, "fold")
 STACK_STUB(stack_split, "split")

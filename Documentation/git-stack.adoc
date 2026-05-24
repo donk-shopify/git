@@ -131,9 +131,25 @@ subcommand documents its column layout in its COMMANDS entry.
 	crash mid-create leaves either no change or a fully created
 	branch.
 
-'modify'::
-	Amend the current branch (or add a commit) and replay
-	descendants.
+'modify' [-c] [-m <msg>]::
+	Replace the current branch's tip with a new commit built from
+	the index, then replay every descendant chain onto the new
+	tip via the sequencer with `rebase.updateRefsInclude` widening
+	the carry to `refs/stack/`. Two modes:
++
+* default (amend): the new commit's parents are HEAD's parents, so
+  the branch's history depth stays the same. Reuses HEAD's commit
+  message unless `-m <msg>` is given.
+* `-c, --commit`: the new commit's parent is HEAD, so the branch
+  grows by one commit. `-m <msg>` provides the message; otherwise
+  the branch name is used as a placeholder.
++
+The branch ref update is reflog-tagged `stack(modify)` (or
+`stack(modify(-c))` for `-c`); descendant replays are reflog-tagged
+`stack(restack-children)`. HEAD is restored to the modified branch
+after the replay so `modify` is observably a no-op on HEAD beyond
+advancing the current branch's tip. Refuses on a frozen branch (see
+`stack freeze`).
 
 'squash'::
 	Collapse the current branch's commits into one, replay
