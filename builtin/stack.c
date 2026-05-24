@@ -18,6 +18,9 @@
 #include "pathspec.h"
 #include "tree.h"
 #include "tree-walk.h"
+#include "add-patch.h"
+#include "lockfile.h"
+#include "unpack-trees.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
@@ -2510,11 +2513,284 @@ out:
 	return ret;
 }
 
+/* ------------------------------------------------------------------ */
+/* C46: split --by-hunk                                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Write `tree_oid` to an on-disk index at `path`. Mirrors the helper
+ * by the same name in builtin/history.c which is static there; we
+ * duplicate it because run_add_p_index needs an on-disk index file.
+ */
+static int stack_write_ondisk_index(struct repository *repo,
+				    const struct object_id *tree_oid,
+				    const char *path)
+{
+	struct unpack_trees_options opts = { 0 };
+	struct lock_file lock = LOCK_INIT;
+	struct tree_desc tree_desc;
+	struct index_state index;
+	struct tree *tree;
+	int ret = -1;
+
+	index_state_init(&index, repo);
+	opts.head_idx = -1;
+	opts.src_index = &index;
+	opts.dst_index = &index;
+
+	tree = repo_parse_tree_indirect(repo, tree_oid);
+	if (!tree)
+		goto out;
+	init_tree_desc(&tree_desc, &tree->object.oid, tree->buffer,
+		       tree->size);
+	if (unpack_trees(1, &tree_desc, &opts)) {
+		error(_("unable to populate index with tree"));
+		goto out;
+	}
+	prime_cache_tree(repo, &index, tree);
+	if (hold_lock_file_for_update(&lock, path, 0) < 0) {
+		error_errno(_("unable to acquire index lock"));
+		goto out;
+	}
+	if (write_locked_index(&index, &lock, COMMIT_LOCK)) {
+		error(_("unable to write index"));
+		rollback_lock_file(&lock);
+		goto out;
+	}
+	ret = 0;
+out:
+	release_index(&index);
+	return ret;
+}
+
+static int stack_split_by_hunk(struct repository *repo,
+			       const char *branch,
+			       const char *new_name)
+{
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf new_head_ref = STRBUF_INIT;
+	struct strbuf new_stack_ref = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf index_path = STRBUF_INIT;
+	struct object_id branch_tip, branch_base;
+	struct object_id parent_tree_oid;
+	struct object_id c1_oid, c2_oid;
+	struct commit *tip_commit;
+	struct commit *parent_commit;
+	struct commit_list *p1_parents = NULL;
+	struct commit_list *p2_parents = NULL;
+	struct interactive_options interactive_opts = INTERACTIVE_OPTIONS_INIT;
+	struct index_state idx;
+	struct pathspec empty_ps;
+	struct tree *split_tree;
+	struct ref_transaction *tx = NULL;
+	const char *tip_msg = NULL;
+	char tip_hex[GIT_MAX_HEXSZ + 1];
+	int ret = 0;
+
+	index_state_init(&idx, repo);
+	memset(&empty_ps, 0, sizeof(empty_ps));
+	empty_ps.recursive = 1;
+	empty_ps.has_wildcard = 1;
+	empty_ps.max_depth = -1;
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, branch);
+	strbuf_addf(&new_head_ref, "refs/heads/%s", new_name);
+	strbuf_addf(&new_stack_ref, "%s%s", STACK_REF_PREFIX, new_name);
+
+	if (refs_read_ref(get_main_ref_store(repo), stack_ref.buf,
+			  &branch_base)) {
+		ret = error(_("'%s' is not a tracked stack branch"), branch);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
+			  &branch_tip)) {
+		ret = error(_("could not read '%s'"), head_ref.buf);
+		goto out;
+	}
+	{
+		struct object_id existing;
+		if (!refs_read_ref(get_main_ref_store(repo),
+				   new_head_ref.buf, &existing)) {
+			ret = error(_("branch '%s' already exists"),
+				    new_name);
+			goto out;
+		}
+	}
+
+	tip_commit = lookup_commit_reference(repo, &branch_tip);
+	if (!tip_commit || repo_parse_commit(repo, tip_commit) ||
+	    !tip_commit->parents) {
+		ret = error(_("'%s' has no parent commit to diff against"),
+			    branch);
+		goto out;
+	}
+	parent_commit = tip_commit->parents->item;
+	if (repo_parse_commit(repo, parent_commit)) {
+		ret = error(_("could not parse parent of '%s'"), branch);
+		goto out;
+	}
+	oidcpy(&parent_tree_oid, get_commit_tree_oid(parent_commit));
+
+	/* Stage the parent's tree to a temp index, then run add -p
+	 * against the tip commit. Selected hunks land in the temp
+	 * index as "staged"; unselected ones stay only in the worktree
+	 * we won't touch. */
+	repo_git_path_replace(repo, &index_path, "%s",
+			      "stack-split-by-hunk.index");
+	if (stack_write_ondisk_index(repo, &parent_tree_oid,
+				     index_path.buf)) {
+		ret = error(_("could not seed temp index"));
+		goto out;
+	}
+	if (read_index_from(&idx, index_path.buf, repo->gitdir) < 0) {
+		ret = error(_("could not read temp index"));
+		goto out;
+	}
+
+	oid_to_hex_r(tip_hex, &branch_tip);
+	ret = run_add_p_index(repo, &idx, index_path.buf, &interactive_opts,
+			      tip_hex, &empty_ps, ADD_P_DISALLOW_EDIT);
+	if (ret < 0) {
+		ret = error(_("hunk selection failed or was cancelled"));
+		goto out;
+	}
+
+	split_tree = write_in_core_index_as_tree(repo, &idx);
+	unlink(index_path.buf);
+	if (!split_tree) {
+		ret = error(_("could not write split tree"));
+		goto out;
+	}
+
+	if (oideq(&split_tree->object.oid, &parent_tree_oid)) {
+		ret = error(_("no hunks selected; current branch would "
+			      "lose every change"));
+		goto out;
+	}
+	if (oideq(&split_tree->object.oid,
+		  get_commit_tree_oid(tip_commit))) {
+		ret = error(_("all hunks selected; nothing would move out"));
+		goto out;
+	}
+
+	/* C1 = (split_tree, parent=X.parent, msg=X's msg) */
+	{
+		const char *raw = repo_get_commit_buffer(repo, tip_commit,
+							 NULL);
+		if (raw) {
+			const char *body = strstr(raw, "\n\n");
+			tip_msg = xstrdup(body ? body + 2 : raw);
+			repo_unuse_commit_buffer(repo, tip_commit, raw);
+		} else {
+			tip_msg = xstrdup(branch);
+		}
+		commit_list_insert(parent_commit, &p1_parents);
+		if (commit_tree_extended(tip_msg, strlen(tip_msg),
+					 &split_tree->object.oid,
+					 p1_parents, &c1_oid, NULL, NULL,
+					 NULL, NULL)) {
+			ret = error(_("failed to create C1 commit"));
+			goto out;
+		}
+	}
+
+	/* C2 = (X.tree, parent=C1, msg="split: hunks") */
+	{
+		const char *m = "split: hunks";
+		struct commit *c1c = lookup_commit_reference(repo, &c1_oid);
+		commit_list_insert(c1c, &p2_parents);
+		if (commit_tree_extended(m, strlen(m),
+					 get_commit_tree_oid(tip_commit),
+					 p2_parents, &c2_oid, NULL, NULL,
+					 NULL, NULL)) {
+			ret = error(_("failed to create C2 commit"));
+			goto out;
+		}
+	}
+
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		char *key = xstrfmt("branch.%s.stackparent", new_name);
+		if (repo_config_set_in_file_gently(repo, cfg_file, key,
+						   NULL, branch) < 0) {
+			free(key);
+			free(cfg_file);
+			ret = error(_("failed to set %s"), key);
+			goto out;
+		}
+		free(key);
+		free(cfg_file);
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref-tx: %s"), err.buf);
+		goto out;
+	}
+	stack_reflog_msg(&msg, "split(--by-hunk)", branch);
+	if (ref_transaction_update(tx, head_ref.buf, &c1_oid, &branch_tip,
+				   NULL, NULL, 0, msg.buf, &err)) {
+		ret = error(_("ref-tx branch rewrite failed: %s"), err.buf);
+		goto out;
+	}
+	strbuf_reset(&msg);
+	stack_reflog_msg(&msg, "split(--by-hunk)", new_name);
+	if (ref_transaction_update(tx, new_head_ref.buf, &c2_oid,
+				   null_oid(the_hash_algo), NULL, NULL,
+				   0, msg.buf, &err) ||
+	    ref_transaction_update(tx, new_stack_ref.buf, &c1_oid,
+				   null_oid(the_hash_algo), NULL, NULL,
+				   0, msg.buf, &err)) {
+		ret = error(_("ref-tx new branch create failed: %s"),
+			    err.buf);
+		goto out;
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+	/* Hard-reset to C1 (current branch's new tip). */
+	{
+		struct reset_head_opts rh = { 0 };
+		rh.oid = &c1_oid;
+		rh.flags = RESET_HEAD_HARD |
+			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		rh.default_reflog_action = "stack";
+		if (reset_head(repo, &rh))
+			ret = error(_("failed to refresh worktree for '%s'"),
+				    branch);
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	if (index_path.len)
+		unlink(index_path.buf);
+	free_commit_list(p1_parents);
+	free_commit_list(p2_parents);
+	free((void *)tip_msg);
+	release_index(&idx);
+	strbuf_release(&index_path);
+	strbuf_release(&head_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&new_head_ref);
+	strbuf_release(&new_stack_ref);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	return ret;
+}
+
 static int stack_split(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
 	int by_commit = 0;
 	int by_file = 0;
+	int by_hunk = 0;
 	struct option opts[] = {
 		OPT_BOOL(0, "by-commit", &by_commit,
 			 N_("split at commit boundaries; arguments name "
@@ -2522,11 +2798,14 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 		OPT_BOOL(0, "by-file", &by_file,
 			 N_("split the tip commit; argv = <pathspec> "
 			    "<new-branch-name>")),
+		OPT_BOOL(0, "by-hunk", &by_hunk,
+			 N_("interactively select hunks to keep in the "
+			    "current branch; argv = <new-branch-name>")),
 		OPT_END(),
 	};
 	const char * const usage[] = {
 		N_("git stack split (--by-commit <name>... | "
-		   "--by-file <pathspec> <name>)"),
+		   "--by-file <pathspec> <name> | --by-hunk <name>)"),
 		NULL,
 	};
 	char *branch = NULL;
@@ -2534,9 +2813,9 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
-	if (by_commit + by_file != 1) {
-		ret = error(_("exactly one of --by-commit or --by-file is "
-			      "required"));
+	if (by_commit + by_file + by_hunk != 1) {
+		ret = error(_("exactly one of --by-commit, --by-file, "
+			      "or --by-hunk is required"));
 		goto out;
 	}
 
@@ -2555,13 +2834,19 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 			goto out;
 		}
 		ret = stack_split_by_commit(repo, branch, argv + 1, argc - 1);
-	} else {
+	} else if (by_file) {
 		if (argc != 3) {
 			ret = error(_("--by-file requires <pathspec> "
 				      "<new-branch-name>"));
 			goto out;
 		}
 		ret = stack_split_by_file(repo, branch, argv[1], argv[2]);
+	} else {
+		if (argc != 2) {
+			ret = error(_("--by-hunk requires <new-branch-name>"));
+			goto out;
+		}
+		ret = stack_split_by_hunk(repo, branch, argv[1]);
 	}
 
 out:

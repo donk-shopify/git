@@ -234,6 +234,20 @@ the rewritten tip so the moved files disappear locally until the
 user switches up to the new branch; HEAD stays on the current
 branch.
 
+'split' --by-hunk <name>::
+	Interactively select hunks from the tip commit's parent-to-tip
+	diff. Selected hunks ('y') STAY in the current branch's new
+	tip; unselected hunks ('n') are lifted to the new branch
+	above. Mirrors `git add -p`'s interaction: 'y' / 'n' / 'q' /
+	'a' / 'd' / '/' / 's' / 'e' / '?'.
++
+Implementation reuses `run_add_p_index` from `add-patch.h` to drive
+the picker against a temp on-disk index seeded with the tip's
+parent's tree. Refuses if no hunks were selected (current would
+lose every change) or every hunk was selected (nothing would move
+out). The current branch's worktree is hard-reset to the rewritten
+tip; HEAD stays on the current branch.
+
 'absorb'::
 	Route staged hunks to the nearest stack ancestor that last
 	touched them.

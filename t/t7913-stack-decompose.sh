@@ -146,4 +146,66 @@ test_expect_success 'split --by-file refuses on the bottom commit (no parent dif
 	)
 '
 
+# -------------------------------------------------------------------
+# split --by-hunk (C45 tests / C46 implementation)
+# -------------------------------------------------------------------
+
+# split --by-hunk uses run_add_p interactively. Tests script the
+# stdin responses: 'y' keeps the hunk in the current branch's new tip,
+# 'n' lifts it to the new branch above. 'q' aborts the picker but
+# accepts what was selected so far (matching add -p semantics).
+
+test_expect_success 'split --by-hunk with all-y refuses (all hunks would stay)' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		echo first >a.txt &&
+		echo "" >>a.txt &&
+		echo middle >>a.txt &&
+		echo "" >>a.txt &&
+		echo last >>a.txt &&
+		git add a.txt &&
+		git commit -q -m multi-hunk &&
+		# Reply "y" to every hunk -- nothing moves out.
+		yes y | test_must_fail git stack split --by-hunk newbr 2>err &&
+		test_grep "all hunks selected" err
+	)
+'
+
+test_expect_success 'split --by-hunk with all-n refuses (current would lose every change)' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create feat &&
+		echo first >a.txt &&
+		git add a.txt &&
+		git commit -q -m only-a &&
+		yes n | test_must_fail git stack split --by-hunk newbr 2>err &&
+		test_grep "no hunks selected" err
+	)
+'
+
+test_expect_success 'split --by-hunk refuses on untracked branches' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git switch -c free_branch &&
+		echo aaa >a.txt &&
+		git add a.txt &&
+		git commit -q -m a &&
+		yes y | test_must_fail git stack split --by-hunk newbr 2>err &&
+		test_grep "not a tracked stack branch" err
+	)
+'
+
 test_done
