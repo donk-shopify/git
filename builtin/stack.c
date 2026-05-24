@@ -20,6 +20,7 @@
 #include "read-cache-ll.h"
 #include "refs.h"
 #include "repository.h"
+#include "revision.h"
 #include "reset.h"
 #include "strbuf.h"
 #include "string-list.h"
@@ -377,7 +378,89 @@ struct stack_sequencer_run {
 	const char *head_name;		/* refs/heads/<leaf> */
 	int update_refs;		/* pass to complete_action */
 	const char *op_name;		/* used in plan-file path and reflog */
+	/*
+	 * Optional caller-supplied todo list. When `manual_todo` is set
+	 * and non-empty, sequencer_make_script is skipped and the
+	 * supplied script is used verbatim. complete_action's automatic
+	 * update-ref-command insertion is also skipped (update_refs is
+	 * forced to 0 internally); the caller must emit any
+	 * `update-ref` instructions it needs via stack_todo_emit_*.
+	 *
+	 * Required structure-changing operations (move, reorder,
+	 * reparent-track) build the todo by hand because the natural
+	 * order of picks does not match the order the user requested.
+	 */
+	const struct strbuf *manual_todo;
 };
+
+/* ------------------------------------------------------------------ */
+/* C32: custom todo-list helpers                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Thin wrappers over strbuf for assembling todo lists by hand.
+ * Each helper appends one instruction terminated by a newline.
+ * Callers stack these in the order they want the sequencer to execute.
+ */
+
+static void stack_todo_emit_pick(struct strbuf *out,
+				 const struct object_id *oid)
+{
+	strbuf_addf(out, "pick %s\n", oid_to_hex(oid));
+}
+
+static void stack_todo_emit_update_ref(struct strbuf *out,
+				       const char *refname)
+{
+	strbuf_addf(out, "update-ref %s\n", refname);
+}
+
+static void stack_todo_emit_label(struct strbuf *out, const char *label)
+{
+	strbuf_addf(out, "label %s\n", label);
+}
+
+static void stack_todo_emit_reset(struct strbuf *out, const char *label)
+{
+	strbuf_addf(out, "reset %s\n", label);
+}
+
+/*
+ * Walk <base..tip> in oldest-first order and emit `pick <oid>` for
+ * every commit. Mirrors sequencer_make_script for a single linear
+ * range but in caller-controlled positioning. The revision walker is
+ * given the topological-sort flags and reverse so commits appear in
+ * chronological order.
+ */
+static int stack_todo_emit_range(struct repository *repo,
+				 struct strbuf *out,
+				 const struct object_id *base,
+				 const struct object_id *tip)
+{
+	struct rev_info revs;
+	struct commit *c;
+	struct object_id base_copy = *base;
+	struct object_id tip_copy = *tip;
+	int ret = 0;
+
+	repo_init_revisions(repo, &revs, NULL);
+	revs.topo_order = 1;
+	revs.reverse = 1;
+	revs.limited = 1;
+
+	if (add_pending_oid(&revs, NULL, &tip_copy, 0),
+	    add_pending_oid(&revs, NULL, &base_copy, UNINTERESTING),
+	    prepare_revision_walk(&revs)) {
+		ret = error(_("failed to walk %s..%s"),
+			    oid_to_hex(base), oid_to_hex(tip));
+		goto out;
+	}
+	while ((c = get_revision(&revs)))
+		stack_todo_emit_pick(out, &c->object.oid);
+out:
+	release_revisions(&revs);
+	return ret;
+}
 
 static const char *stack_rebase_dir(struct repository *repo)
 {
@@ -451,10 +534,20 @@ static int stack_run_sequencer(struct repository *repo,
 		goto out;
 	}
 
-	strvec_pushl(&script_args, "", revisions, NULL);
-	if (sequencer_make_script(repo, &todo_list.buf, &script_args, flags)) {
-		ret = error(_("could not generate todo list for restack"));
-		goto out;
+	if (run->manual_todo && run->manual_todo->len) {
+		/*
+		 * Use the caller-supplied script verbatim. The caller is
+		 * responsible for any update-ref instructions, so
+		 * complete_action's automatic insertion is suppressed below.
+		 */
+		strbuf_addbuf(&todo_list.buf, run->manual_todo);
+	} else {
+		strvec_pushl(&script_args, "", revisions, NULL);
+		if (sequencer_make_script(repo, &todo_list.buf, &script_args,
+					  flags)) {
+			ret = error(_("could not generate todo list for restack"));
+			goto out;
+		}
 	}
 
 	discard_index(repo->index);
@@ -471,15 +564,23 @@ static int stack_run_sequencer(struct repository *repo,
 	 * extended with update-ref commands by complete_action) IS the plan.
 	 * Force the sequence editor to a no-op for the duration of the call
 	 * so edit_todo_list() reads the file back unchanged.
+	 *
+	 * When manual_todo is set, also suppress complete_action's
+	 * automatic `todo_list_add_update_ref_commands` injection (the
+	 * caller controls every update-ref via stack_todo_emit_update_ref).
 	 */
 	{
 		const char *saved_seq = getenv("GIT_SEQUENCE_EDITOR");
 		char *saved_seq_copy = saved_seq ? xstrdup(saved_seq) : NULL;
+		unsigned effective_update_refs =
+			run->manual_todo && run->manual_todo->len ?
+				0 : run->update_refs;
 		setenv("GIT_SEQUENCE_EDITOR", ":", 1);
 		ret = complete_action(repo, &replay, flags,
 				      shortrev, run->onto_name, run->onto,
 				      &run->leaf, &commands,
-				      0 /*autosquash*/, run->update_refs,
+				      0 /*autosquash*/,
+				      effective_update_refs,
 				      &todo_list);
 		if (saved_seq_copy) {
 			setenv("GIT_SEQUENCE_EDITOR", saved_seq_copy, 1);
