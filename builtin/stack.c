@@ -532,7 +532,72 @@ out:
 	return ret;
 }
 
-STACK_STUB(stack_children, "children")
+/* ------------------------------------------------------------------ */
+/* C11: children                                                       */
+/* ------------------------------------------------------------------ */
+
+struct children_ctx {
+	struct repository *repo;
+	const char *target;
+	struct string_list *out;
+};
+
+static int children_collect_cb(const char *branch, void *data)
+{
+	struct children_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
+	    !strcmp(p, c->target))
+		string_list_insert(c->out, branch);
+	free(p);
+	return 0;
+}
+
+static int stack_children(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("machine-readable output")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack children [--porcelain] [<branch>]"),
+		NULL,
+	};
+	const char *branch;
+	struct string_list kids = STRING_LIST_INIT_DUP;
+	struct children_ctx ctx;
+	int i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc > 1)
+		usage_with_options(usage, opts);
+
+	if (argc == 1)
+		branch = argv[0];
+	else {
+		branch = current_branch_name(repo);
+		if (!branch)
+			return error(_("could not determine current branch"));
+	}
+
+	ctx.repo = repo;
+	ctx.target = branch;
+	ctx.out = &kids;
+	stack_for_each_tracked_branch(repo, children_collect_cb, &ctx);
+
+	for (i = 0; i < kids.nr; i++) {
+		if (porcelain)
+			printf("%s\t%s\n", branch, kids.items[i].string);
+		else
+			puts(kids.items[i].string);
+	}
+	string_list_clear(&kids, 0);
+	return 0;
+}
+
 STACK_STUB(stack_create, "create")
 STACK_STUB(stack_modify, "modify")
 STACK_STUB(stack_squash, "squash")

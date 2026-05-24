@@ -110,7 +110,8 @@ Without `--reinit`, refuses to run if `stack.trunk` is already set.
 
 'children' [--porcelain] [<branch>]::
 	List every tracked branch that records `<branch>` as its
-	parent.
+	parent, sorted, one per line. With `--porcelain`, the output
+	is a tab-separated `<parent>\t<child>` record per line.
 
 
 PORCELAIN OUTPUT
