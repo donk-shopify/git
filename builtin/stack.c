@@ -9,8 +9,10 @@
 #include "parse-options.h"
 #include "path.h"
 #include "refs.h"
+#include "reset.h"
 #include "strbuf.h"
 #include "string-list.h"
+#include "strmap.h"
 
 static char const * const builtin_stack_usage[] = {
 	N_("git stack <subcommand> [<options>]"),
@@ -224,6 +226,109 @@ static int stack_for_each_tracked_branch(struct repository *repo,
 	};
 	return refs_for_each_ref_ext(get_main_ref_store(repo),
 				     stack_iter_cb, &ctx, &opts);
+}
+
+/* ------------------------------------------------------------------ */
+/* C12 helpers: worktree update, graph snapshot, freeze gate.          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Switch HEAD to `target` and refresh the worktree to match. Wraps
+ * reset_head() which itself drives unpack_trees() in the way
+ * builtin/checkout.c's `switch_branches` does for a normal branch
+ * switch (research \xc2\xa74 "checkout"/"create").
+ */
+MAYBE_UNUSED
+static int stack_switch_worktree(struct repository *repo, const char *target)
+{
+	struct strbuf full = STRBUF_INIT;
+	struct reset_head_opts opts = { 0 };
+	int ret;
+
+	strbuf_addf(&full, "refs/heads/%s", target);
+	opts.branch = full.buf;
+	opts.default_reflog_action = "stack";
+	opts.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+	ret = reset_head(repo, &opts);
+	strbuf_release(&full);
+	return ret;
+}
+
+/*
+ * In-memory snapshot of the stack graph: every tracked branch and the
+ * map from each branch to its parent's name. Populated in one pass via
+ * stack_for_each_tracked_branch. Consumers walk it without further
+ * config / ref reads.
+ */
+struct stack_graph {
+	struct strmap parent_of;	/* branch -> xstrdup'd parent name */
+	struct string_list branches;	/* sorted list of tracked branches */
+};
+
+MAYBE_UNUSED
+static void stack_graph_init(struct stack_graph *g)
+{
+	strmap_init(&g->parent_of);
+	string_list_init_dup(&g->branches);
+}
+
+MAYBE_UNUSED
+static void stack_graph_clear(struct stack_graph *g)
+{
+	strmap_clear(&g->parent_of, 1);
+	string_list_clear(&g->branches, 0);
+}
+
+struct graph_load_ctx {
+	struct repository *repo;
+	struct stack_graph *graph;
+};
+
+static int graph_load_cb(const char *branch, void *data)
+{
+	struct graph_load_ctx *c = data;
+	char *p = NULL;
+
+	string_list_insert(&c->graph->branches, branch);
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p)
+		strmap_put(&c->graph->parent_of, branch, p);
+	else
+		free(p);
+	return 0;
+}
+
+MAYBE_UNUSED
+static int stack_graph_snapshot(struct repository *repo, struct stack_graph *g)
+{
+	struct graph_load_ctx ctx = { .repo = repo, .graph = g };
+	return stack_for_each_tracked_branch(repo, graph_load_cb, &ctx);
+}
+
+/*
+ * Read stack.frozen.<branch> via repo_config_get_bool. Returns 1 if the
+ * branch is frozen, 0 otherwise. Used by commit-replaying and
+ * structure-changing mutators only (per the operating rule); lifecycle
+ * mutators do not consult this gate.
+ */
+static int stack_is_frozen(struct repository *repo, const char *branch)
+{
+	struct strbuf key = STRBUF_INIT;
+	int val = 0;
+
+	strbuf_addf(&key, "stack.frozen.%s", branch);
+	repo_config_get_bool(repo, key.buf, &val);
+	strbuf_release(&key);
+	return val;
+}
+
+MAYBE_UNUSED
+static int stack_assert_not_frozen(struct repository *repo, const char *branch)
+{
+	if (stack_is_frozen(repo, branch))
+		return error(_("branch '%s' is frozen for stack ops; "
+			       "run 'git stack unfreeze %s' to allow this"),
+			     branch, branch);
+	return 0;
 }
 
 /*
