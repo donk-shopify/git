@@ -159,8 +159,16 @@ subcommand documents its column layout in its COMMANDS entry.
 'restack'::
 	Replay every branch in the stack onto its current parent.
 
-'delete'::
-	Delete a branch, reseating its descendants onto its parent.
+'delete' <branch>::
+	Delete `<branch>` and repoint each direct child's
+	`refs/stack/<c>` at the deleted branch's parent's tip, while
+	rewriting each child's `branch.<c>.stackParent` to name the
+	new parent. The deletion + repoint land in a single ref
+	transaction.
++
+Descendants beyond direct children currently require the restack
+driver, which lands in C23 of the implementation plan; until then,
+`delete` refuses when grandchildren are present.
 
 'pop'::
 	Switch HEAD to the recorded parent of the current branch, then

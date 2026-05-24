@@ -871,7 +871,170 @@ STACK_STUB(stack_absorb, "absorb")
 STACK_STUB(stack_move, "move")
 STACK_STUB(stack_reorder, "reorder")
 STACK_STUB(stack_restack, "restack")
-STACK_STUB(stack_delete, "delete")
+/* ------------------------------------------------------------------ */
+/* C20: delete (leaf and leafy-children cases; C23 closes the TODO).   */
+/* ------------------------------------------------------------------ */
+
+struct delete_collect_ctx {
+	struct repository *repo;
+	const char *target;
+	struct string_list *children;
+};
+
+static int delete_collect_children_cb(const char *branch, void *data)
+{
+	struct delete_collect_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
+	    !strcmp(p, c->target))
+		string_list_insert(c->children, branch);
+	free(p);
+	return 0;
+}
+
+struct grandchild_check_ctx {
+	struct repository *repo;
+	struct string_list *children;
+	int has_grandchildren;
+};
+
+static int grandchild_check_cb(const char *branch, void *data)
+{
+	struct grandchild_check_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p) {
+		if (string_list_lookup(c->children, p))
+			c->has_grandchildren = 1;
+	}
+	free(p);
+	return 0;
+}
+
+static int stack_delete(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack delete <branch>"),
+		NULL,
+	};
+	const char *target;
+	char *parent_name = NULL;
+	struct object_id parent_tip;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf heads_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct string_list children = STRING_LIST_INIT_DUP;
+	struct delete_collect_ctx collect_ctx;
+	struct grandchild_check_ctx gc_ctx;
+	int ret = 0;
+	int i;
+	char *cfg_file = NULL;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	target = argv[0];
+
+	if (stack_schema_read_parent(repo, target, &parent_name) || !parent_name) {
+		ret = error(_("branch '%s' is not tracked"), target);
+		goto out;
+	}
+	if (resolve_branch_tip(repo, parent_name, &parent_tip)) {
+		ret = error(_("recorded parent '%s' does not exist"),
+			    parent_name);
+		goto out;
+	}
+
+	/* Collect direct children. */
+	collect_ctx.repo = repo;
+	collect_ctx.target = target;
+	collect_ctx.children = &children;
+	stack_for_each_tracked_branch(repo, delete_collect_children_cb,
+				      &collect_ctx);
+
+	/*
+	 * Leafy-children restriction (closed in C23 by the restack
+	 * driver). Any grandchildren would require commit-replay we
+	 * don't yet have, so refuse instead of corrupting state.
+	 */
+	gc_ctx.repo = repo;
+	gc_ctx.children = &children;
+	gc_ctx.has_grandchildren = 0;
+	stack_for_each_tracked_branch(repo, grandchild_check_cb, &gc_ctx);
+	if (gc_ctx.has_grandchildren) {
+		ret = error(_("branch '%s' has descendants beyond its direct "
+			      "children; non-leafy delete will be enabled by "
+			      "the restack driver (C23)"), target);
+		goto out;
+	}
+
+	strbuf_addf(&heads_ref, "refs/heads/%s", target);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, target);
+	stack_reflog_msg(&msg, "delete", target);
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	if (ref_transaction_delete(tx, heads_ref.buf, NULL, NULL, REF_NO_DEREF,
+				   msg.buf, &err) ||
+	    ref_transaction_delete(tx, stack_ref.buf, NULL, NULL, 0,
+				   msg.buf, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	for (i = 0; i < children.nr; i++) {
+		struct strbuf cref = STRBUF_INIT;
+		strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX,
+			    children.items[i].string);
+		if (ref_transaction_update(tx, cref.buf, &parent_tip, NULL,
+					   NULL, NULL, 0, msg.buf, &err)) {
+			strbuf_release(&cref);
+			ret = error("%s", err.buf);
+			goto out;
+		}
+		strbuf_release(&cref);
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	cfg_file = repo_git_path(repo, "config");
+	/* Clear the deleted branch's own stackParent. */
+	{
+		struct strbuf k = STRBUF_INIT;
+		strbuf_addf(&k, "branch.%s.stackparent", target);
+		repo_config_set_in_file_gently(repo, cfg_file, k.buf,
+					       NULL, NULL);
+		strbuf_release(&k);
+	}
+	/* Repoint every child's stackParent at the deleted branch's parent. */
+	for (i = 0; i < children.nr; i++) {
+		struct strbuf k = STRBUF_INIT;
+		strbuf_addf(&k, "branch.%s.stackparent",
+			    children.items[i].string);
+		repo_config_set_in_file_gently(repo, cfg_file, k.buf,
+					       NULL, parent_name);
+		strbuf_release(&k);
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(parent_name);
+	free(cfg_file);
+	string_list_clear(&children, 0);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	strbuf_release(&heads_ref);
+	strbuf_release(&stack_ref);
+	return ret;
+}
 /* ------------------------------------------------------------------ */
 /* C16: pop                                                            */
 /* ------------------------------------------------------------------ */
