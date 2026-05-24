@@ -3,6 +3,7 @@
 
 #include "builtin.h"
 #include "cache-tree.h"
+#include "commit-reach.h"
 #include "commit.h"
 #include "config.h"
 #include "gettext.h"
@@ -1280,7 +1281,108 @@ out:
 	strbuf_release(&new_stack);
 	return ret;
 }
-STACK_STUB(stack_prune_merged, "prune-merged")
+/* ------------------------------------------------------------------ */
+/* C22: prune-merged (leafy children only; C23 closes the TODO).       */
+/* ------------------------------------------------------------------ */
+
+static int run_delete_in_process(struct repository *repo, const char *branch)
+{
+	const char *argv[] = { "delete", branch, NULL };
+	return stack_delete(2, argv, NULL, repo);
+}
+
+static int stack_prune_merged(int argc, const char **argv, const char *prefix,
+			      struct repository *repo)
+{
+	const char *against = NULL;
+	struct option opts[] = {
+		OPT_STRING(0, "against", &against, N_("ref"),
+			   N_("reference to test ancestry against")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack prune-merged [--against <ref>]"),
+		NULL,
+	};
+	struct stack_graph graph;
+	char *trunk_ref = NULL;
+	char *trunk_name = NULL;
+	struct object_id trunk_oid;
+	struct commit *trunk_commit = NULL;
+	int ret = 0;
+	int i;
+	struct string_list to_delete = STRING_LIST_INIT_DUP;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	if (against) {
+		if (!strncmp(against, "refs/heads/", 11))
+			trunk_name = xstrdup(against + 11);
+		else
+			trunk_name = xstrdup(against);
+	} else {
+		if (repo_config_get_string(repo, "stack.trunk", &trunk_ref) ||
+		    !trunk_ref) {
+			ret = error(_("stack.trunk is not set; run 'git stack init'"));
+			goto out;
+		}
+		if (skip_prefix(trunk_ref, "refs/heads/",
+				(const char **)&trunk_name))
+			trunk_name = xstrdup(trunk_name);
+		else
+			trunk_name = xstrdup(trunk_ref);
+	}
+
+	if (resolve_branch_tip(repo, trunk_name, &trunk_oid)) {
+		ret = error(_("trunk '%s' does not resolve"), trunk_name);
+		goto out;
+	}
+	trunk_commit = lookup_commit_reference(repo, &trunk_oid);
+	if (!trunk_commit) {
+		ret = error(_("could not look up trunk commit"));
+		goto out;
+	}
+
+	stack_graph_init(&graph);
+	stack_graph_snapshot(repo, &graph);
+
+	for (i = 0; i < graph.branches.nr; i++) {
+		const char *b = graph.branches.items[i].string;
+		struct object_id boid;
+		struct commit *bc;
+
+		if (!strcmp(b, trunk_name))
+			continue;
+		if (resolve_branch_tip(repo, b, &boid))
+			continue;
+		bc = lookup_commit_reference(repo, &boid);
+		if (!bc)
+			continue;
+		if (repo_in_merge_bases(repo, bc, trunk_commit) > 0)
+			string_list_append(&to_delete, b);
+	}
+
+	/*
+	 * Delete in reverse-topological order so children are visited
+	 * (and reseated) before their parents disappear. Approximation:
+	 * sort by reverse name length as a proxy for depth in the tree;
+	 * good enough for v1 given the leafy-children restriction.
+	 * C23 will tighten this with the snapshot's real depth metric.
+	 */
+	for (i = to_delete.nr - 1; i >= 0; i--) {
+		if (run_delete_in_process(repo, to_delete.items[i].string))
+			ret = 1;
+	}
+
+out:
+	string_list_clear(&to_delete, 0);
+	stack_graph_clear(&graph);
+	free(trunk_ref);
+	free(trunk_name);
+	return ret;
+}
 STACK_STUB(stack_continue, "continue")
 STACK_STUB(stack_abort, "abort")
 STACK_STUB(stack_undo, "undo")

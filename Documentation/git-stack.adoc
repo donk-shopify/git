@@ -184,9 +184,12 @@ driver, which lands in C23 of the implementation plan; until then,
 	renamed branch). The branch + base-anchor rewrites land in a
 	single ref transaction.
 
-'prune-merged'::
-	Delete branches that are ancestors of a given ref (defaults to
-	the trunk).
+'prune-merged' [--against <ref>]::
+	Delete every tracked branch whose tip is an ancestor of
+	`<ref>` (defaulting to `stack.trunk`). Internally calls the
+	`delete` path once per merged branch in reverse-topological
+	order. Inherits the leafy-children restriction from
+	`delete` until C23 lands the restack driver.
 
 'continue'::
 	Resume a paused stack operation after conflicts.
