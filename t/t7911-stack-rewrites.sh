@@ -91,4 +91,111 @@ test_expect_success 'modify --amend replays a single descendant via the sequence
 	)
 '
 
+# -------------------------------------------------------------------
+# squash (C26 tests / C27 implementation)
+# -------------------------------------------------------------------
+
+# Builds a three-commit leaf branch:
+#   main : base
+#   A    : base <- a1 <- a2 <- a3
+setup_multi_commit_leaf () {
+	git init "$1" &&
+	(
+		cd "$1" &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		test_commit a2 &&
+		test_commit a3
+	)
+}
+
+test_expect_success 'squash collapses a leaf branch onto its recorded base' '
+	test_when_finished "rm -rf w" &&
+	setup_multi_commit_leaf w &&
+	(
+		cd w &&
+		base=$(git rev-parse refs/stack/A) &&
+		old_tree=$(git rev-parse HEAD^{tree}) &&
+		git stack squash -m squashed &&
+		# Exactly one commit between the base and the new tip.
+		test 1 = $(git rev-list --count "$base..HEAD") &&
+		# Parent of the new tip is the recorded base.
+		test "$base" = "$(git rev-parse HEAD^)" &&
+		# Worktree is unchanged.
+		test "$old_tree" = "$(git rev-parse HEAD^{tree})" &&
+		# Commit message reflects the override.
+		git log -1 --format=%B HEAD | grep -q "^squashed$"
+	)
+'
+
+test_expect_success 'squash default message concatenates the squashed commit messages' '
+	test_when_finished "rm -rf w" &&
+	setup_multi_commit_leaf w &&
+	(
+		cd w &&
+		git stack squash &&
+		# The default message body lists every squashed subject in
+		# chronological order (oldest first).
+		body=$(git log -1 --format=%B HEAD) &&
+		echo "$body" | grep -q "^a1$" &&
+		echo "$body" | grep -q "^a2$" &&
+		echo "$body" | grep -q "^a3$" &&
+		# Subjects appear in their original order: a1 before a2,
+		# a2 before a3.
+		a1_line=$(echo "$body" | grep -n "^a1$" | cut -d: -f1) &&
+		a2_line=$(echo "$body" | grep -n "^a2$" | cut -d: -f1) &&
+		a3_line=$(echo "$body" | grep -n "^a3$" | cut -d: -f1) &&
+		test "$a1_line" -lt "$a2_line" &&
+		test "$a2_line" -lt "$a3_line"
+	)
+'
+
+test_expect_success 'squash replays descendants onto the squashed tip' '
+	test_when_finished "rm -rf w" &&
+	# A has two commits; B sits on top with one commit.
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		test_commit a2 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		old_B=$(git rev-parse B) &&
+		git stack squash -m squashed &&
+		new_A=$(git rev-parse refs/heads/A) &&
+		new_B=$(git rev-parse refs/heads/B) &&
+		# A collapsed to a single commit on the recorded base.
+		base=$(git rev-parse refs/stack/A) &&
+		test 1 = $(git rev-list --count "$base..$new_A") &&
+		# B was replayed onto the new A; its tip changed.
+		test "$new_B" != "$old_B" &&
+		# B is a descendant of the new A.
+		test "$(git rev-parse refs/heads/B^)" = "$new_A" &&
+		# refs/stack/B advanced to the new A tip.
+		test "$(git rev-parse refs/stack/B)" = "$new_A" &&
+		# HEAD is restored to A (not the leaf B).
+		test "$new_A" = "$(git rev-parse HEAD)"
+	)
+'
+
+test_expect_success 'squash refuses when the branch has only one commit on its base' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		test_must_fail git stack squash 2>err &&
+		test_grep "nothing to squash" err
+	)
+'
+
 test_done
