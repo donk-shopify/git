@@ -220,6 +220,20 @@ The operation does not rewrite any commits -- it only repoints
 branch (with its `refs/stack/<name>` and `branch.<name>.stackparent`)
 in a single ref transaction. HEAD stays on the current branch.
 
+'split' --by-file <pathspec> <name>::
+	Move the pathspec-matching changes out of the tip commit into
+	a new branch ABOVE the current one. The current branch's tip
+	is rewritten to a new commit whose tree has the pathspec
+	entries restored to the parent's version (or deleted if not in
+	parent); the new branch sits on top with the original tree.
++
+Refuses when the current branch is not tracked, when the pathspec
+matches no changes between the tip and its parent, or when the new
+name already exists. The current branch's worktree is hard-reset to
+the rewritten tip so the moved files disappear locally until the
+user switches up to the new branch; HEAD stays on the current
+branch.
+
 'absorb'::
 	Route staged hunks to the nearest stack ancestor that last
 	touched them.

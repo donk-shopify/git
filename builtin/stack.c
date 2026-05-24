@@ -15,9 +15,13 @@
 #include "hex.h"
 #include "ident.h"
 #include "object.h"
+#include "pathspec.h"
+#include "tree.h"
+#include "tree-walk.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
+#include "read-cache.h"
 #include "read-cache-ll.h"
 #include "refs.h"
 #include "repository.h"
@@ -2186,18 +2190,343 @@ out:
 	return ret;
 }
 
+/* ------------------------------------------------------------------ */
+/* C43: split --by-file                                                */
+/* ------------------------------------------------------------------ */
+
+struct split_by_file_walk_ctx {
+	struct repository *repo;
+	struct index_state *index;
+};
+
+static int split_by_file_walk_cb(const struct object_id *oid,
+				 struct strbuf *base,
+				 const char *path,
+				 unsigned int mode,
+				 void *data)
+{
+	struct split_by_file_walk_ctx *c = data;
+	struct cache_entry *ce;
+	size_t saved_len;
+
+	if (S_ISDIR(mode))
+		return READ_TREE_RECURSIVE;
+
+	saved_len = base->len;
+	strbuf_addstr(base, path);
+	ce = make_cache_entry(c->index, mode, oid, base->buf, 0, 0);
+	if (ce)
+		add_index_entry(c->index, ce,
+				ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
+	strbuf_setlen(base, saved_len);
+	return 0;
+}
+
+static int read_tree_into_index(struct repository *repo,
+				const struct object_id *tree_oid,
+				struct index_state *out)
+{
+	struct tree *tree;
+	struct strbuf base = STRBUF_INIT;
+	struct split_by_file_walk_ctx ctx;
+	struct pathspec empty_ps;
+	int ret;
+
+	tree = repo_parse_tree_indirect(repo, tree_oid);
+	if (!tree)
+		return error(_("could not parse tree %s"),
+			     oid_to_hex(tree_oid));
+	repo_read_index(repo);
+
+	memset(&empty_ps, 0, sizeof(empty_ps));
+	empty_ps.recursive = 1;
+	empty_ps.has_wildcard = 1;
+	empty_ps.max_depth = -1;
+
+	ctx.repo = repo;
+	ctx.index = out;
+	ret = read_tree_at(repo, tree, &base, 0, &empty_ps,
+			   split_by_file_walk_cb, &ctx);
+	strbuf_release(&base);
+	return ret;
+}
+
+static int stack_split_by_file(struct repository *repo,
+			       const char *branch,
+			       const char *pathspec_str,
+			       const char *new_name)
+{
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf new_head_ref = STRBUF_INIT;
+	struct strbuf new_stack_ref = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct object_id branch_tip, branch_base;
+	struct object_id new_t1, c1_oid, c2_oid;
+	struct object_id parent_tree_oid;
+	struct commit *tip_commit;
+	struct commit *parent_commit = NULL;
+	struct commit_list *p1_parents = NULL;
+	struct commit_list *p2_parents = NULL;
+	struct index_state idx = { 0 };
+	struct pathspec pathspec;
+	const char *pathspec_argv[2];
+	const char *tip_msg = NULL;
+	struct ref_transaction *tx = NULL;
+	int matched = 0;
+	int i;
+	int ret = 0;
+
+	memset(&pathspec, 0, sizeof(pathspec));
+	index_state_init(&idx, repo);
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, branch);
+	strbuf_addf(&new_head_ref, "refs/heads/%s", new_name);
+	strbuf_addf(&new_stack_ref, "%s%s", STACK_REF_PREFIX, new_name);
+
+	if (refs_read_ref(get_main_ref_store(repo), stack_ref.buf,
+			  &branch_base)) {
+		ret = error(_("'%s' is not a tracked stack branch"), branch);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
+			  &branch_tip)) {
+		ret = error(_("could not read '%s'"), head_ref.buf);
+		goto out;
+	}
+	{
+		struct object_id existing;
+		if (!refs_read_ref(get_main_ref_store(repo),
+				   new_head_ref.buf, &existing)) {
+			ret = error(_("branch '%s' already exists"),
+				    new_name);
+			goto out;
+		}
+	}
+
+	tip_commit = lookup_commit_reference(repo, &branch_tip);
+	if (!tip_commit || repo_parse_commit(repo, tip_commit) ||
+	    !tip_commit->parents) {
+		ret = error(_("'%s' has no parent commit to diff against"),
+			    branch);
+		goto out;
+	}
+	parent_commit = tip_commit->parents->item;
+	if (repo_parse_commit(repo, parent_commit)) {
+		ret = error(_("could not parse parent of '%s'"), branch);
+		goto out;
+	}
+	oidcpy(&parent_tree_oid, get_commit_tree_oid(parent_commit));
+
+	/* Read tip's tree into the index, then patch pathspec-matching
+	 * entries back to parent's tree (or remove if not in parent). */
+	if (read_tree_into_index(repo, get_commit_tree_oid(tip_commit),
+				 &idx)) {
+		ret = error(_("could not read tip tree"));
+		goto out;
+	}
+
+	pathspec_argv[0] = pathspec_str;
+	pathspec_argv[1] = NULL;
+	parse_pathspec(&pathspec, PATHSPEC_ALL_MAGIC, 0, NULL, pathspec_argv);
+
+	for (i = 0; i < idx.cache_nr; ) {
+		struct cache_entry *ce = idx.cache[i];
+		struct object_id poid;
+		unsigned short pmode;
+		int in_parent;
+		if (!ce_path_match(&idx, ce, &pathspec, NULL)) {
+			i++;
+			continue;
+		}
+		in_parent = !get_tree_entry(repo, &parent_tree_oid,
+					    ce->name, &poid, &pmode);
+		if (in_parent) {
+			/* Replace with parent's version. */
+			if (!oideq(&ce->oid, &poid) ||
+			    ce->ce_mode != pmode) {
+				struct cache_entry *new_ce =
+					make_cache_entry(&idx, pmode, &poid,
+							 ce->name, 0, 0);
+				if (!new_ce) {
+					ret = error(_("could not build cache "
+						      "entry for '%s'"),
+						    ce->name);
+					goto out;
+				}
+				new_ce->ce_flags |= CE_VALID;
+				remove_index_entry_at(&idx, i);
+				add_index_entry(&idx, new_ce,
+						ADD_CACHE_OK_TO_ADD |
+						ADD_CACHE_OK_TO_REPLACE);
+				matched = 1;
+				continue;
+			}
+		} else {
+			/* Not in parent: tip added this path. Remove. */
+			remove_index_entry_at(&idx, i);
+			matched = 1;
+			continue;
+		}
+		i++;
+	}
+
+	if (!matched) {
+		ret = error(_("no matching changes between '%s' and its "
+			      "parent for pathspec '%s'"),
+			    branch, pathspec_str);
+		goto out;
+	}
+
+	{
+		char *idx_path = repo_git_path(repo, "stack-split-index");
+		int rc;
+		rc = write_index_as_tree(&new_t1, &idx, idx_path,
+					 WRITE_TREE_SILENT, NULL);
+		unlink(idx_path);
+		free(idx_path);
+		if (rc) {
+			ret = error(_("failed to write split tree"));
+			goto out;
+		}
+	}
+
+	/* Commit C1 (current branch's new tip). */
+	{
+		const char *raw = repo_get_commit_buffer(repo, tip_commit,
+							 NULL);
+		if (raw) {
+			const char *body = strstr(raw, "\n\n");
+			tip_msg = xstrdup(body ? body + 2 : raw);
+			repo_unuse_commit_buffer(repo, tip_commit, raw);
+		} else {
+			tip_msg = xstrdup(branch);
+		}
+		commit_list_insert(parent_commit, &p1_parents);
+		if (commit_tree_extended(tip_msg, strlen(tip_msg), &new_t1,
+					 p1_parents, &c1_oid, NULL, NULL,
+					 NULL, NULL)) {
+			ret = error(_("failed to create C1 commit"));
+			goto out;
+		}
+	}
+
+	/* Commit C2 (the moved-out commit on top of C1). */
+	{
+		const char *m = "split: moved out";
+		struct commit *c1c = lookup_commit_reference(repo, &c1_oid);
+		commit_list_insert(c1c, &p2_parents);
+		if (commit_tree_extended(m, strlen(m),
+					 get_commit_tree_oid(tip_commit),
+					 p2_parents, &c2_oid, NULL, NULL,
+					 NULL, NULL)) {
+			ret = error(_("failed to create C2 commit"));
+			goto out;
+		}
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref-tx: %s"), err.buf);
+		goto out;
+	}
+
+	/* Atomic-write rule: config first. */
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		char *key = xstrfmt("branch.%s.stackparent", new_name);
+		if (repo_config_set_in_file_gently(repo, cfg_file, key,
+						   NULL, branch) < 0) {
+			free(key);
+			free(cfg_file);
+			ret = error(_("failed to set %s"), key);
+			goto out;
+		}
+		free(key);
+		free(cfg_file);
+	}
+
+	stack_reflog_msg(&msg, "split(--by-file)", branch);
+	if (ref_transaction_update(tx, head_ref.buf, &c1_oid, &branch_tip,
+				   NULL, NULL, 0, msg.buf, &err)) {
+		ret = error(_("ref-tx branch rewrite failed: %s"), err.buf);
+		goto out;
+	}
+	strbuf_reset(&msg);
+	stack_reflog_msg(&msg, "split(--by-file)", new_name);
+	if (ref_transaction_update(tx, new_head_ref.buf, &c2_oid,
+				   null_oid(the_hash_algo), NULL, NULL,
+				   0, msg.buf, &err) ||
+	    ref_transaction_update(tx, new_stack_ref.buf, &c1_oid,
+				   null_oid(the_hash_algo), NULL, NULL,
+				   0, msg.buf, &err)) {
+		ret = error(_("ref-tx new branch create failed: %s"),
+			    err.buf);
+		goto out;
+	}
+
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+	/*
+	 * Refresh the worktree to the new branch tip (C1) with a HARD
+	 * reset. The index currently still mirrors X.tree (the pre-split
+	 * tip) and the worktree has the pathspec-matching files; a plain
+	 * twoway-merge unpack would see them as "uncommitted changes
+	 * vs new HEAD" because the new tree no longer has them. The hard
+	 * reset overwrites the worktree to match C1, which is the
+	 * post-split semantic: the moved files are gone from the current
+	 * branch's worktree until the user switches up to the new branch.
+	 */
+	{
+		struct reset_head_opts rh = { 0 };
+		rh.oid = &c1_oid;
+		rh.flags = RESET_HEAD_HARD |
+			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		rh.default_reflog_action = "stack";
+		if (reset_head(repo, &rh))
+			ret = error(_("failed to refresh worktree for '%s'"),
+				    branch);
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free_commit_list(p1_parents);
+	free_commit_list(p2_parents);
+	free((void *)tip_msg);
+	clear_pathspec(&pathspec);
+	release_index(&idx);
+	strbuf_release(&head_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&new_head_ref);
+	strbuf_release(&new_stack_ref);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	return ret;
+}
+
 static int stack_split(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
 	int by_commit = 0;
+	int by_file = 0;
 	struct option opts[] = {
 		OPT_BOOL(0, "by-commit", &by_commit,
 			 N_("split at commit boundaries; arguments name "
 			    "the new branches")),
+		OPT_BOOL(0, "by-file", &by_file,
+			 N_("split the tip commit; argv = <pathspec> "
+			    "<new-branch-name>")),
 		OPT_END(),
 	};
 	const char * const usage[] = {
-		N_("git stack split --by-commit <name>..."),
+		N_("git stack split (--by-commit <name>... | "
+		   "--by-file <pathspec> <name>)"),
 		NULL,
 	};
 	char *branch = NULL;
@@ -2205,12 +2534,9 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
-	if (!by_commit) {
-		ret = error(_("a mode flag is required (--by-commit)"));
-		goto out;
-	}
-	if (argc < 2) {
-		ret = error(_("at least one new branch name is required"));
+	if (by_commit + by_file != 1) {
+		ret = error(_("exactly one of --by-commit or --by-file is "
+			      "required"));
 		goto out;
 	}
 
@@ -2222,7 +2548,21 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 		goto out;
 	}
 
-	ret = stack_split_by_commit(repo, branch, argv + 1, argc - 1);
+	if (by_commit) {
+		if (argc < 2) {
+			ret = error(_("at least one new branch name is "
+				      "required"));
+			goto out;
+		}
+		ret = stack_split_by_commit(repo, branch, argv + 1, argc - 1);
+	} else {
+		if (argc != 3) {
+			ret = error(_("--by-file requires <pathspec> "
+				      "<new-branch-name>"));
+			goto out;
+		}
+		ret = stack_split_by_file(repo, branch, argv[1], argv[2]);
+	}
 
 out:
 	free(branch);
