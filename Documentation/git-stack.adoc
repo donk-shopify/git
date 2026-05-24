@@ -243,8 +243,29 @@ own commits onto the moved branch's new tip without re-applying the
 moved branch's commits a second time. This is the bug-prone case
 called out in research \xc2\xa73.3.
 
-'reorder'::
-	Rewrite the order of branches in the current stack.
+'reorder' <branch> <branch> [<branch>...]::
+	Rewrite the order of branches in a contiguous segment of the
+	stack. The named branches are the segment in the desired new
+	order, listed from bottom to top. The first named branch is
+	reparented onto the original external parent of the segment;
+	every subsequent named branch is reparented onto its
+	predecessor in the new chain.
++
+The named set must cover a contiguous segment of the current stack
+exactly. Omitting a middle branch is refused with "does not cover"
+(its descendants would be orphaned); naming branches with two
+different external parents is refused for the same reason.
++
+Mechanics: a manual todo list (built via the C32 helpers) emits
+picks for each named branch's pre-reorder commits in the new order.
+The sequencer detaches HEAD at the external parent's tip, runs the
+picks, and leaves HEAD at the top of the new chain. The
+post-sequencer block walks HEAD's first-parent chain peeling each
+branch's commit count to reconstruct every new branch tip, then
+rewrites every named branch's `branch.<X>.stackparent` (config first)
+and `refs/heads/<X>` + `refs/stack/<X>` (single ref transaction).
+HEAD is restored to the bottom of the new chain. Refuses if any
+named branch is frozen.
 
 'restack'::
 	Replay every descendant of the current branch onto its current

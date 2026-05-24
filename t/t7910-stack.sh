@@ -49,7 +49,7 @@ SUBCOMMANDS="init track untrack parent children create modify squash
 for sub in $SUBCOMMANDS
 do
 	case $sub in
-	init|track|untrack|parent|children|create|modify|squash|fold|restack|move|pop|rename|delete|prune-merged|freeze|unfreeze|checkout|up|down|top|bottom)
+	init|track|untrack|parent|children|create|modify|squash|fold|restack|move|reorder|pop|rename|delete|prune-merged|freeze|unfreeze|checkout|up|down|top|bottom)
 		# implemented; the stub test no longer applies.
 		continue ;;
 	esac

@@ -14,6 +14,7 @@
 #include "gettext.h"
 #include "hex.h"
 #include "ident.h"
+#include "object.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
@@ -444,13 +445,14 @@ static int stack_todo_emit_range(struct repository *repo,
 	int ret = 0;
 
 	repo_init_revisions(repo, &revs, NULL);
-	revs.topo_order = 1;
 	revs.reverse = 1;
+	revs.topo_order = 1;
 	revs.limited = 1;
 
-	if (add_pending_oid(&revs, NULL, &tip_copy, 0),
-	    add_pending_oid(&revs, NULL, &base_copy, UNINTERESTING),
-	    prepare_revision_walk(&revs)) {
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	add_pending_oid(&revs, NULL, &tip_copy, 0);
+	add_pending_oid(&revs, NULL, &base_copy, UNINTERESTING);
+	if (prepare_revision_walk(&revs)) {
 		ret = error(_("failed to walk %s..%s"),
 			    oid_to_hex(base), oid_to_hex(tip));
 		goto out;
@@ -2317,7 +2319,381 @@ out:
 	strbuf_release(&err);
 	return ret;
 }
-STACK_STUB(stack_reorder, "reorder")
+/* ------------------------------------------------------------------ */
+/* C38: reorder                                                        */
+/* ------------------------------------------------------------------ */
+
+struct reorder_entry {
+	const char *name;	/* not owned -- points into argv */
+	struct object_id base;	/* refs/stack/<name> pre-reorder */
+	struct object_id tip;	/* refs/heads/<name> pre-reorder */
+	int n_commits;		/* count of commits in base..tip */
+};
+
+static int count_commits_in_range(struct repository *repo,
+				  const struct object_id *base,
+				  const struct object_id *tip,
+				  int *out)
+{
+	struct rev_info revs;
+	struct commit *c;
+	struct object_id base_copy = *base;
+	struct object_id tip_copy = *tip;
+	int n = 0;
+	int ret = 0;
+
+	repo_init_revisions(repo, &revs, NULL);
+	revs.topo_order = 1;
+	revs.limited = 1;
+	/*
+	 * Clear leftover SEEN / UNINTERESTING marks from any previous
+	 * revision walk in this process. The flags live on the in-memory
+	 * commit objects across walks and would otherwise mask commits
+	 * we want to count this time.
+	 */
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	add_pending_oid(&revs, NULL, &tip_copy, 0);
+	add_pending_oid(&revs, NULL, &base_copy, UNINTERESTING);
+	if (prepare_revision_walk(&revs)) {
+		ret = -1;
+		goto out;
+	}
+	while ((c = get_revision(&revs)))
+		n++;
+	*out = n;
+out:
+	release_revisions(&revs);
+	return ret;
+}
+
+static int stack_reorder(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack reorder <branch>..."),
+		NULL,
+	};
+	struct reorder_entry *entries = NULL;
+	struct strset named_set = STRSET_INIT;
+	struct stack_graph graph;
+	int graph_init = 0;
+	const char *root_parent = NULL;
+	struct object_id root_tip;
+	struct commit *root_commit = NULL;
+	struct strbuf todo = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct stack_sequencer_run run = { 0 };
+	struct ref_transaction *tx = NULL;
+	int i, total_picks = 0;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	/* parse_options consumed --options; argv[1..argc-1] are positional */
+	if (argc < 3) {
+		ret = error(_("at least two branches are required to reorder"));
+		goto out;
+	}
+
+	ALLOC_ARRAY(entries, argc - 1);
+	for (i = 1; i < argc; i++) {
+		struct reorder_entry *e = &entries[i - 1];
+		struct strbuf bref = STRBUF_INIT;
+		struct strbuf sref = STRBUF_INIT;
+		e->name = argv[i];
+		if (strset_contains(&named_set, e->name)) {
+			ret = error(_("branch '%s' named twice in reorder"),
+				    e->name);
+			strbuf_release(&bref);
+			strbuf_release(&sref);
+			goto out;
+		}
+		strset_add(&named_set, e->name);
+		strbuf_addf(&bref, "refs/heads/%s", e->name);
+		strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, e->name);
+		if (refs_read_ref(get_main_ref_store(repo), bref.buf,
+				  &e->tip) ||
+		    refs_read_ref(get_main_ref_store(repo), sref.buf,
+				  &e->base)) {
+			ret = error(_("'%s' is not a tracked stack branch"),
+				    e->name);
+			strbuf_release(&bref);
+			strbuf_release(&sref);
+			goto out;
+		}
+		strbuf_release(&bref);
+		strbuf_release(&sref);
+		if (count_commits_in_range(repo, &e->base, &e->tip,
+					   &e->n_commits)) {
+			ret = error(_("could not count commits for '%s'"),
+				    e->name);
+			goto out;
+		}
+		if (stack_assert_not_frozen(repo, e->name)) {
+			ret = 1;
+			goto out;
+		}
+		total_picks += e->n_commits;
+	}
+
+	/*
+	 * Coverage check: every named branch's OLD stackparent must
+	 * either be another named branch (in-set) or be exactly ONE
+	 * external root. If two named branches have different external
+	 * parents, the named set is not contiguous.
+	 *
+	 * Also: every branch NOT in the named set whose stackparent IS
+	 * in the named set would be orphaned by the reorder; refuse.
+	 */
+	stack_graph_init(&graph);
+	graph_init = 1;
+	stack_graph_snapshot(repo, &graph);
+	for (i = 0; i < argc - 1; i++) {
+		const char *name = entries[i].name;
+		char *p = NULL;
+		if (stack_schema_read_parent(repo, name, &p) || !p) {
+			ret = error(_("'%s' has no recorded stack parent"),
+				    name);
+			free(p);
+			goto out;
+		}
+		if (!strset_contains(&named_set, p)) {
+			/* external parent */
+			if (root_parent && strcmp(root_parent, p)) {
+				ret = error(_("named chain does not cover a "
+					      "contiguous segment: '%s' and "
+					      "'%s' have different external "
+					      "parents ('%s' vs '%s')"),
+					    name, entries[0].name,
+					    p, root_parent);
+				free(p);
+				goto out;
+			}
+			root_parent = p; /* leak intentional; freed below */
+		} else {
+			free(p);
+		}
+	}
+	if (!root_parent) {
+		ret = error(_("named chain has no external parent (cycle?)"));
+		goto out;
+	}
+	/* Orphan check: any branch with stackparent in named_set must
+	 * itself be in named_set. */
+	for (i = 0; i < graph.branches.nr; i++) {
+		const char *b = graph.branches.items[i].string;
+		const char *bp = strmap_get(&graph.parent_of, b);
+		if (!bp)
+			continue;
+		if (strset_contains(&named_set, bp) &&
+		    !strset_contains(&named_set, b)) {
+			ret = error(_("named chain does not cover '%s' "
+				      "(its parent '%s' is in the reorder "
+				      "set)"), b, bp);
+			goto out;
+		}
+	}
+
+	/* Resolve the root parent. */
+	{
+		struct strbuf rref = STRBUF_INIT;
+		strbuf_addf(&rref, "refs/heads/%s", root_parent);
+		if (refs_read_ref(get_main_ref_store(repo), rref.buf,
+				  &root_tip)) {
+			strbuf_release(&rref);
+			ret = error(_("could not read '%s'"),
+				    root_parent);
+			goto out;
+		}
+		strbuf_release(&rref);
+	}
+	root_commit = lookup_commit_reference(repo, &root_tip);
+	if (!root_commit) {
+		ret = error(_("could not look up '%s'"), root_parent);
+		goto out;
+	}
+
+	/*
+	 * Build the manual todo: for each named branch in new order,
+	 * emit picks for that branch's pre-reorder range. The picks
+	 * accumulate onto HEAD which checkout_onto detaches at
+	 * root_tip. update-ref instructions are NOT emitted here because
+	 * the manual_todo path makes them no-ops (the update_refs_state
+	 * file isn't pre-populated by complete_action when update_refs
+	 * is 0). The post-sequencer block updates each branch's ref via
+	 * HEAD-parent walk.
+	 */
+	for (i = 0; i < argc - 1; i++) {
+		struct reorder_entry *e = &entries[i];
+		if (stack_todo_emit_range(repo, &todo, &e->base, &e->tip)) {
+			ret = error(_("failed to emit picks for '%s'"),
+				    e->name);
+			goto out;
+		}
+	}
+
+	/* Detach HEAD before the sequencer (per move's rationale). */
+	{
+		struct reset_head_opts dh = { 0 };
+		struct object_id curhead;
+		if (repo_get_oid(repo, "HEAD", &curhead)) {
+			ret = error(_("could not read HEAD"));
+			goto out;
+		}
+		dh.oid = &curhead;
+		dh.flags = RESET_HEAD_DETACH;
+		dh.default_reflog_action = "stack";
+		if (reset_head(repo, &dh)) {
+			ret = error(_("could not detach HEAD"));
+			goto out;
+		}
+	}
+
+	run.onto = root_commit;
+	run.onto_name = root_parent;
+	run.base = root_tip; /* unused when manual_todo is set */
+	run.leaf = entries[argc - 2].tip; /* old top tip (orig-head record) */
+	run.head_name = NULL;
+	run.update_refs = 0;
+	run.op_name = "reorder";
+	run.manual_todo = &todo;
+	if (stack_run_sequencer(repo, &run)) {
+		ret = error(_("reorder sequencer failed"));
+		goto out;
+	}
+
+	/*
+	 * Post-sequencer: HEAD is detached at the top of the new chain.
+	 * Walk HEAD's first-parent chain N(k-1)..0 in the named-branch
+	 * order to compute each branch's new tip oid.
+	 *
+	 * The branch at position i (0-indexed from bottom) corresponds
+	 * to HEAD^(sum of n_commits[j] for j > i) ... i.e. peel back by
+	 * the count of commits in branches above it.
+	 */
+	{
+		struct object_id cur;
+		int k = argc - 1; /* number of named branches */
+		struct object_id *new_tips;
+		int peel;
+
+		if (repo_get_oid(repo, "HEAD", &cur)) {
+			ret = error(_("could not read HEAD after reorder"));
+			goto out;
+		}
+		ALLOC_ARRAY(new_tips, k);
+		/* From top (k-1) down to bottom (0). */
+		for (i = k - 1; i >= 0; i--) {
+			oidcpy(&new_tips[i], &cur);
+			/* Peel back by entries[i].n_commits to get the
+			 * tip of the branch below. */
+			for (peel = 0; peel < entries[i].n_commits; peel++) {
+				struct commit *c =
+					lookup_commit_reference(repo, &cur);
+				if (!c || repo_parse_commit(repo, c) ||
+				    !c->parents) {
+					free(new_tips);
+					ret = error(_("could not peel HEAD "
+						      "for branch '%s'"),
+						    entries[i].name);
+					goto out;
+				}
+				oidcpy(&cur, &c->parents->item->object.oid);
+			}
+		}
+
+		/*
+		 * Atomicity: write configs first, then ref-tx, per the
+		 * operating rule.
+		 */
+		{
+			char *cfg_file = repo_git_path(repo, "config");
+			for (i = 0; i < k; i++) {
+				const char *new_parent =
+					(i == 0) ? root_parent
+						 : entries[i - 1].name;
+				char *key = xstrfmt("branch.%s.stackparent",
+						    entries[i].name);
+				if (repo_config_set_in_file_gently(
+					    repo, cfg_file, key, NULL,
+					    new_parent) < 0) {
+					ret = error(_("failed to set %s"),
+						    key);
+					free(key);
+					free(cfg_file);
+					free(new_tips);
+					goto out;
+				}
+				free(key);
+			}
+			free(cfg_file);
+		}
+
+		tx = ref_store_transaction_begin(get_main_ref_store(repo),
+						 0, &err);
+		if (!tx) {
+			ret = error(_("could not begin ref-tx: %s"),
+				    err.buf);
+			free(new_tips);
+			goto out;
+		}
+		for (i = 0; i < k; i++) {
+			struct reorder_entry *e = &entries[i];
+			struct object_id new_base =
+				(i == 0) ? root_tip : new_tips[i - 1];
+			struct strbuf hb = STRBUF_INIT;
+			struct strbuf sb = STRBUF_INIT;
+			strbuf_addf(&hb, "refs/heads/%s", e->name);
+			strbuf_addf(&sb, "%s%s", STACK_REF_PREFIX, e->name);
+			strbuf_reset(&msg);
+			stack_reflog_msg(&msg, "reorder", e->name);
+			if (ref_transaction_update(tx, hb.buf, &new_tips[i],
+						   &e->tip, NULL, NULL, 0,
+						   msg.buf, &err) ||
+			    ref_transaction_update(tx, sb.buf, &new_base,
+						   &e->base, NULL, NULL, 0,
+						   msg.buf, &err)) {
+				strbuf_release(&hb);
+				strbuf_release(&sb);
+				free(new_tips);
+				ret = error(_("ref-tx reorder update failed: "
+					      "%s"), err.buf);
+				goto out;
+			}
+			strbuf_release(&hb);
+			strbuf_release(&sb);
+		}
+		if (ref_transaction_commit(tx, &err)) {
+			free(new_tips);
+			ret = error(_("ref-tx commit failed: %s"), err.buf);
+			goto out;
+		}
+		free(new_tips);
+	}
+
+	/*
+	 * Restore HEAD to the bottom of the new chain (the first named
+	 * branch). This matches the common-case user intent: 'I just
+	 * rearranged the stack, drop me at the new chain start.'
+	 */
+	if (stack_switch_worktree(repo, entries[0].name))
+		ret = error(_("failed to restore HEAD to '%s'"),
+			    entries[0].name);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	if (graph_init)
+		stack_graph_clear(&graph);
+	free(entries);
+	strset_clear(&named_set);
+	strbuf_release(&todo);
+	strbuf_release(&err);
+	strbuf_release(&msg);
+	return ret;
+}
 /* ------------------------------------------------------------------ */
 /* C31: restack                                                        */
 /* ------------------------------------------------------------------ */
