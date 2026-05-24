@@ -158,4 +158,88 @@ test_expect_success 'move --only restores HEAD to the moved branch' '
 	)
 '
 
+# -------------------------------------------------------------------
+# reorder (C37 tests / C38 implementation)
+# -------------------------------------------------------------------
+
+# Linear stack:
+#   main : base
+#   A    : base <- a1
+#   B    : base <- a1 <- b1
+#   C    : base <- a1 <- b1 <- c1
+setup_three_branch_linear () {
+	git init "$1" &&
+	(
+		cd "$1" &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git stack create C &&
+		test_commit c1
+	)
+}
+
+test_expect_success 'reorder rewrites a 3-branch linear segment' '
+	test_when_finished "rm -rf w" &&
+	setup_three_branch_linear w &&
+	(
+		cd w &&
+		# Reorder so the new chain is A -> C -> B (was A -> B -> C).
+		# We name the chain in new order from bottom to top; the
+		# bottom of the chain is reparented onto its current
+		# stackparent (A).
+		git stack reorder C B &&
+		# Topology check: C^ is now A; B^ is now C.
+		test "$(git rev-parse refs/heads/C^)" = "$(git rev-parse refs/heads/A)" &&
+		test "$(git rev-parse refs/heads/B^)" = "$(git rev-parse refs/heads/C)" &&
+		# Stack metadata reflects the new chain.
+		test "$(git config branch.C.stackparent)" = "A" &&
+		test "$(git config branch.B.stackparent)" = "C" &&
+		test "$(git rev-parse refs/stack/C)" = "$(git rev-parse refs/heads/A)" &&
+		test "$(git rev-parse refs/stack/B)" = "$(git rev-parse refs/heads/C)"
+	)
+'
+
+test_expect_success 'reorder rewrites a 4-branch linear segment' '
+	test_when_finished "rm -rf w" &&
+	# Build A -> B -> C -> D, then reorder to A -> D -> B -> C.
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git stack create C &&
+		test_commit c1 &&
+		git stack create D &&
+		test_commit d1 &&
+		git stack reorder D B C &&
+		test "$(git rev-parse refs/heads/D^)" = "$(git rev-parse refs/heads/A)" &&
+		test "$(git rev-parse refs/heads/B^)" = "$(git rev-parse refs/heads/D)" &&
+		test "$(git rev-parse refs/heads/C^)" = "$(git rev-parse refs/heads/B)" &&
+		test "$(git config branch.D.stackparent)" = "A" &&
+		test "$(git config branch.B.stackparent)" = "D" &&
+		test "$(git config branch.C.stackparent)" = "B"
+	)
+'
+
+test_expect_success 'reorder refuses when the named chain is not contiguous' '
+	test_when_finished "rm -rf w" &&
+	setup_three_branch_linear w &&
+	(
+		cd w &&
+		# A and C are not adjacent (B sits between them in the old
+		# chain). The new chain itself is fine -- A then C -- but
+		# B is dropped from the reorder, which is ambiguous.
+		test_must_fail git stack reorder A C 2>err &&
+		test_grep "does not cover" err
+	)
+'
+
 test_done
