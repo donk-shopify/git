@@ -151,9 +151,22 @@ after the replay so `modify` is observably a no-op on HEAD beyond
 advancing the current branch's tip. Refuses on a frozen branch (see
 `stack freeze`).
 
-'squash'::
-	Collapse the current branch's commits into one, replay
-	descendants.
+'squash' [-m <msg>]::
+	Collapse every commit on the current branch onto the recorded
+	base (`refs/stack/<B>`) into a single commit and replay
+	descendants. The squashed commit's tree equals HEAD's tree
+	(squash does not touch the index or worktree). Its parent is
+	the base commit. Refuses with a clear message if the branch
+	has only one commit on its base or if the recorded base is not
+	an ancestor of HEAD.
++
+By default the message is the chronological concatenation of every
+squashed commit's subject (oldest first, one per blank-separated
+paragraph). `-m <msg>` overrides this.
++
+The branch ref update is reflog-tagged `stack(squash)`; descendant
+replays are reflog-tagged `stack(restack-children)`. HEAD is restored
+to the squashed branch after the replay. Refuses on a frozen branch.
 
 'fold'::
 	Merge the current branch into its parent, reseat descendants.

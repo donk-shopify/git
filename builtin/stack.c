@@ -1309,7 +1309,196 @@ out:
 	strbuf_release(&msg);
 	return ret;
 }
-STACK_STUB(stack_squash, "squash")
+/* ------------------------------------------------------------------ */
+/* C27: squash                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Walk the chain HEAD ... base (exclusive of `base`), concatenating
+ * each commit's subject onto `out` in chronological order (oldest
+ * first). The chain is read by following the first parent at each
+ * step, which matches the linear-stack contract: `git stack` does not
+ * track merge commits inside a stack branch.
+ *
+ * Returns the number of commits walked. If the walk reaches a NULL
+ * parent without encountering `base`, returns -1 (caller refuses the
+ * squash with a "base is not an ancestor" message).
+ */
+static int squash_collect_subjects(struct repository *repo,
+				   struct commit *head,
+				   const struct object_id *base,
+				   struct strbuf *out)
+{
+	struct string_list subjects = STRING_LIST_INIT_DUP;
+	struct commit *c = head;
+	int i, count = 0;
+
+	while (c && !oideq(&c->object.oid, base)) {
+		const char *buf, *subject;
+		int len;
+		if (repo_parse_commit(repo, c)) {
+			string_list_clear(&subjects, 0);
+			return -1;
+		}
+		buf = repo_get_commit_buffer(repo, c, NULL);
+		if (!buf) {
+			string_list_clear(&subjects, 0);
+			return -1;
+		}
+		len = find_commit_subject(buf, &subject);
+		string_list_append_nodup(&subjects,
+					 xstrndup(subject, len));
+		repo_unuse_commit_buffer(repo, c, buf);
+		count++;
+		c = c->parents ? c->parents->item : NULL;
+	}
+	if (!c) {
+		string_list_clear(&subjects, 0);
+		return -1;
+	}
+
+	/* Emit oldest-first by iterating in reverse. */
+	for (i = subjects.nr - 1; i >= 0; i--) {
+		strbuf_addstr(out, subjects.items[i].string);
+		strbuf_addch(out, '\n');
+		if (i > 0)
+			strbuf_addch(out, '\n');
+	}
+	string_list_clear(&subjects, 0);
+	return count;
+}
+
+static int stack_squash(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	const char *commit_msg = NULL;
+	struct option opts[] = {
+		OPT_STRING('m', "message", &commit_msg, N_("msg"),
+			   N_("commit message for the squashed commit")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack squash [-m <msg>]"),
+		NULL,
+	};
+	char *branch = NULL;
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf default_msg = STRBUF_INIT;
+	struct object_id head_oid, base_oid, new_oid;
+	struct commit *head_commit;
+	struct commit *base_commit;
+	struct commit_list *parents = NULL;
+	const char *message;
+	int collected;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, branch);
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf, &head_oid)) {
+		ret = error(_("could not read HEAD branch ref"));
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), stack_ref.buf, &base_oid)) {
+		ret = error(_("branch '%s' is not tracked (no %s)"),
+			    branch, stack_ref.buf);
+		goto out;
+	}
+	head_commit = lookup_commit_reference(repo, &head_oid);
+	base_commit = lookup_commit_reference(repo, &base_oid);
+	if (!head_commit || !base_commit) {
+		ret = error(_("could not look up branch commits"));
+		goto out;
+	}
+
+	if (oideq(&head_oid, &base_oid)) {
+		ret = error(_("nothing to squash: '%s' is at its recorded base"),
+			    branch);
+		goto out;
+	}
+
+	/* Build the default message (chronological subject list). */
+	collected = squash_collect_subjects(repo, head_commit, &base_oid,
+					    &default_msg);
+	if (collected < 0) {
+		ret = error(_("nothing to squash: recorded base is not an "
+			      "ancestor of '%s'"), branch);
+		goto out;
+	}
+	if (collected < 2 && !commit_msg) {
+		ret = error(_("nothing to squash: '%s' has only one commit on "
+			      "its base"), branch);
+		goto out;
+	}
+
+	if (commit_msg)
+		message = commit_msg;
+	else
+		message = default_msg.buf;
+
+	commit_list_insert(base_commit, &parents);
+
+	if (commit_tree_extended(message, strlen(message),
+				 get_commit_tree_oid(head_commit),
+				 parents, &new_oid, NULL, NULL, NULL, NULL)) {
+		ret = error(_("failed to create squashed commit"));
+		goto out;
+	}
+
+	stack_reflog_msg(&msg, "squash", branch);
+	if (refs_update_ref(get_main_ref_store(repo), msg.buf, head_ref.buf,
+			    &new_oid, &head_oid, 0, UPDATE_REFS_DIE_ON_ERR)) {
+		ret = 1;
+		goto out;
+	}
+
+	/*
+	 * Refresh HEAD's worktree to the squashed tip. The tree is
+	 * unchanged (squash preserves HEAD's tree), so this is a
+	 * symref / index-cache refresh only.
+	 */
+	{
+		struct reset_head_opts rh = { 0 };
+		rh.oid = &new_oid;
+		rh.default_reflog_action = "stack";
+		rh.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		if (reset_head(repo, &rh)) {
+			ret = error(_("failed to refresh worktree"));
+			goto out;
+		}
+	}
+
+	/* Replay descendants onto the squashed tip. */
+	if (stack_restack_children(repo, branch)) {
+		ret = 1;
+	} else if (stack_switch_worktree(repo, branch)) {
+		ret = error(_("failed to restore HEAD to '%s'"), branch);
+	}
+
+out:
+	free_commit_list(parents);
+	free(branch);
+	strbuf_release(&head_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&msg);
+	strbuf_release(&default_msg);
+	return ret;
+}
+
 STACK_STUB(stack_fold, "fold")
 STACK_STUB(stack_split, "split")
 STACK_STUB(stack_absorb, "absorb")
