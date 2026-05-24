@@ -13,6 +13,7 @@
 #include "strvec.h"
 #include "gettext.h"
 #include "hex.h"
+#include "ident.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
@@ -424,7 +425,28 @@ static int stack_run_sequencer(struct repository *repo,
 	write_file(path.buf, "%s", "");
 	strbuf_release(&path);
 
-	if (write_basic_state(&replay, run->head_name, run->onto, &run->leaf)) {
+	/*
+	 * Deliberately pass NULL for head_name to write_basic_state.
+	 *
+	 * If head_name is set, sequencer.c::pick_commits performs a
+	 * finalization step that runs refs_update_ref(head_name,
+	 * new=HEAD, old=orig_head). When the leaf ref also appears in
+	 * update_refs (because the leaf's tip was decorated with
+	 * refs/heads/<leaf> by add_decorations_to_list), the SAME ref is
+	 * then updated AGAIN by do_update_refs with old=before-rebase
+	 * value. The second update fails its old-value check because the
+	 * ref has already moved. For a single linear rebase the issue is
+	 * silent (the failure is masked by the surrounding success path),
+	 * but for back-to-back sequencer runs in a diamond stack it
+	 * surfaces as 'cannot lock ref ... is at X but expected Y'.
+	 *
+	 * Leaving head_name unset lets do_update_refs be the sole
+	 * authority for advancing refs/heads/<leaf>; HEAD is left
+	 * detached at the leaf's new tip and the caller (e.g.
+	 * stack_modify, stack_restack) is responsible for reattaching
+	 * HEAD via stack_switch_worktree.
+	 */
+	if (write_basic_state(&replay, NULL, run->onto, &run->leaf)) {
 		ret = error(_("could not write rebase state"));
 		goto out;
 	}
@@ -611,17 +633,106 @@ static int stack_restack_children(struct repository *repo,
 			goto out;
 		}
 
-		/* Post-success: advance refs/stack/<child> to parent's tip. */
+		/*
+		 * Post-success: advance refs/stack/<child> to parent's tip,
+		 * and tag every descendant in the chain (child .. leaf) with
+		 * a stack(restack-children) reflog entry. The sequencer's
+		 * do_update_refs path writes the descendants' refs/stack/X
+		 * with a hardcoded "rewritten during rebase" message; the
+		 * reflog-only tag here is what `git stack undo` and other
+		 * reflog readers key off (per the operating rule).
+		 */
 		{
 			struct strbuf msg = STRBUF_INIT;
 			struct strbuf cref = STRBUF_INIT;
-			stack_reflog_msg(&msg, "restack", child);
+			stack_reflog_msg(&msg, "restack-children", child);
 			strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX, child);
 			refs_update_ref(get_main_ref_store(repo), msg.buf,
 					cref.buf, &parent_tip, NULL,
 					0, UPDATE_REFS_DIE_ON_ERR);
 			strbuf_release(&msg);
 			strbuf_release(&cref);
+		}
+		/*
+		 * Tag every branch in the chain below `child` (descendants of
+		 * child, up to and including the leaf) with a reflog-only
+		 * entry. Walks the chain via parent_of in the snapshot; the
+		 * find_leaf_walk above already proved unambiguity.
+		 */
+		{
+			int j;
+			struct strbuf err2 = STRBUF_INIT;
+			struct strbuf rmsg = STRBUF_INIT;
+			struct ref_transaction *rtx =
+				ref_store_transaction_begin(
+					get_main_ref_store(repo), 0, &err2);
+			if (!rtx) {
+				ret = error(_("could not begin reflog tx: %s"),
+					    err2.buf);
+				strbuf_release(&err2);
+				free(leaf_ctx.leaf);
+				goto out;
+			}
+			for (j = 0; j < graph.branches.nr; j++) {
+				const char *desc = graph.branches.items[j].string;
+				const char *walk = desc;
+				const char *p2;
+				int in_chain = 0;
+				/* Walk parents of desc; if we hit `child`,
+				 * desc is in the chain (strict descendant). */
+				while ((p2 = strmap_get(&graph.parent_of,
+							walk))) {
+					if (!strcmp(p2, child)) {
+						in_chain = 1;
+						break;
+					}
+					walk = p2;
+				}
+				if (!in_chain)
+					continue;
+				{
+					struct strbuf dref = STRBUF_INIT;
+					struct object_id cur;
+					strbuf_addf(&dref, "%s%s",
+						    STACK_REF_PREFIX, desc);
+					if (refs_read_ref(get_main_ref_store(repo),
+							  dref.buf, &cur)) {
+						strbuf_release(&dref);
+						continue;
+					}
+					strbuf_reset(&rmsg);
+					stack_reflog_msg(&rmsg,
+							 "restack-children",
+							 desc);
+					if (ref_transaction_update_reflog(
+						    rtx, dref.buf, &cur, &cur,
+						    git_committer_info(0),
+						    rmsg.buf, 0, &err2)) {
+						ret = error(_("ref-tx reflog "
+							      "tag failed: %s"),
+							    err2.buf);
+						strbuf_release(&dref);
+						strbuf_release(&rmsg);
+						strbuf_release(&err2);
+						ref_transaction_free(rtx);
+						free(leaf_ctx.leaf);
+						goto out;
+					}
+					strbuf_release(&dref);
+				}
+			}
+			if (ref_transaction_commit(rtx, &err2)) {
+				ret = error(_("reflog tx commit failed: %s"),
+					    err2.buf);
+				ref_transaction_free(rtx);
+				strbuf_release(&rmsg);
+				strbuf_release(&err2);
+				free(leaf_ctx.leaf);
+				goto out;
+			}
+			ref_transaction_free(rtx);
+			strbuf_release(&rmsg);
+			strbuf_release(&err2);
 		}
 
 		free(leaf_ctx.leaf);
@@ -751,6 +862,20 @@ static int stack_init(int argc, const char **argv, const char *prefix,
 			NULL,
 			CONFIG_FLAGS_FIXED_VALUE) < 0) {
 		ret = error(_("failed to set rebase.updateRefsInclude"));
+		goto out;
+	}
+
+	/*
+	 * Enable reflog logging for every ref in the repo (not just
+	 * refs/heads/, refs/remotes/, refs/notes/, HEAD). Without this,
+	 * refs/stack/<B> updates never persist a reflog entry, which
+	 * defeats both the stack(<op>) reflog-tag convention from C4 and
+	 * the future `git stack undo` reader from C55.
+	 */
+	if (repo_config_set_in_file_gently(repo, cfg_file,
+					   "core.logallrefupdates",
+					   NULL, "always") < 0) {
+		ret = error(_("failed to set core.logAllRefUpdates"));
 		goto out;
 	}
 
@@ -1771,7 +1896,55 @@ STACK_STUB(stack_split, "split")
 STACK_STUB(stack_absorb, "absorb")
 STACK_STUB(stack_move, "move")
 STACK_STUB(stack_reorder, "reorder")
-STACK_STUB(stack_restack, "restack")
+/* ------------------------------------------------------------------ */
+/* C31: restack                                                        */
+/* ------------------------------------------------------------------ */
+
+static int stack_restack(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack restack"),
+		NULL,
+	};
+	char *branch = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+
+	/*
+	 * restack uses the freeze gate to SKIP frozen branches rather
+	 * than die (per the operating rule). The skipping is done inside
+	 * stack_restack_children, which checks each direct-child chain.
+	 * The current branch itself is not modified by restack -- only
+	 * its descendants are replayed -- so we do not call
+	 * stack_assert_not_frozen on `branch` here.
+	 */
+
+	if (stack_restack_children(repo, branch)) {
+		ret = error(_("restack of '%s' failed"), branch);
+		goto out;
+	}
+
+	/*
+	 * The sequencer leaves HEAD on the deepest leaf it replayed.
+	 * Restore HEAD to the branch the user invoked restack from so
+	 * `git stack restack` is observably a no-op on HEAD.
+	 */
+	if (stack_switch_worktree(repo, branch))
+		ret = error(_("failed to restore HEAD to '%s'"), branch);
+
+out:
+	free(branch);
+	return ret;
+}
 /* ------------------------------------------------------------------ */
 /* C20: delete (leaf and leafy-children cases; C23 closes the TODO).   */
 /* ------------------------------------------------------------------ */

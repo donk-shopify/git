@@ -210,7 +210,25 @@ frozen branch or frozen parent.
 	Rewrite the order of branches in the current stack.
 
 'restack'::
-	Replay every branch in the stack onto its current parent.
+	Replay every descendant of the current branch onto its current
+	parent. Uses `stack_restack_children` (the same helper that
+	`modify` / `squash` / `fold` invoke for descendant replay), so
+	the semantics are identical: each direct child's
+	`refs/stack/<C>..<leaf-tip>` range is replayed onto the
+	current branch's tip via the sequencer with `update_refs=1`,
+	and the `refs/stack/<C>` ref advances to the new parent tip.
++
+The current branch itself is not modified by restack -- only its
+descendants are replayed -- so the freeze gate is not consulted on
+the invoking branch. Frozen descendants are skipped (this consults
+the gate per the operating rule). HEAD is restored to the invoking
+branch after the replay so `restack` is observably a no-op on HEAD.
++
+Each `refs/stack/<descendant>` reflog ends up with a top entry
+tagged `stack(restack-children)` -- the post-success path writes
+either a value-changing update or a reflog-only entry for every
+descendant in the chain, so `git stack undo` can later identify and
+roll back the restack.
 
 'delete' <branch>::
 	Delete `<branch>` and repoint each direct child's
