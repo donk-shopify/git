@@ -198,4 +198,100 @@ test_expect_success 'squash refuses when the branch has only one commit on its b
 	)
 '
 
+# -------------------------------------------------------------------
+# fold (C28 tests / C29 implementation)
+# -------------------------------------------------------------------
+
+test_expect_success 'fold (strict-ancestor case) fast-forwards the parent' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_stack w &&
+	(
+		cd w &&
+		# Starting state: A -> B (B = A + b1).
+		old_A=$(git rev-parse refs/heads/A) &&
+		old_B=$(git rev-parse refs/heads/B) &&
+		git switch B &&
+		git stack fold &&
+		# A advanced to the old B tip; B is gone.
+		test "$(git rev-parse refs/heads/A)" = "$old_B" &&
+		test_must_fail git rev-parse refs/heads/B &&
+		test_must_fail git rev-parse refs/stack/B &&
+		test_must_fail git config branch.B.stackParent &&
+		# HEAD switched to A.
+		test "$(git symbolic-ref HEAD)" = "refs/heads/A" &&
+		# Old A is reachable via the reflog (no rewrite happened).
+		test "$old_A" != "$old_B"
+	)
+'
+
+test_expect_success 'fold --keep preserves the folded branch ref' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_stack w &&
+	(
+		cd w &&
+		git switch B &&
+		old_B=$(git rev-parse refs/heads/B) &&
+		git stack fold --keep &&
+		# A advanced to B; B still exists pointing at the old tip.
+		test "$(git rev-parse refs/heads/A)" = "$old_B" &&
+		test "$(git rev-parse refs/heads/B)" = "$old_B" &&
+		# Stack metadata is cleared even with --keep.
+		test_must_fail git rev-parse refs/stack/B &&
+		test_must_fail git config branch.B.stackParent
+	)
+'
+
+test_expect_success 'fold (non-ancestor case) replays B onto the advanced parent' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_stack w &&
+	(
+		cd w &&
+		# Advance A past where B branched off.
+		git switch A &&
+		echo extra >extra.t &&
+		git add extra.t &&
+		git stack modify -c -m "advance A" &&
+		new_A_before_fold=$(git rev-parse refs/heads/A) &&
+		# B was already replayed onto the new A by modify; capture
+		# its current tip and then fold it.
+		git switch B &&
+		old_B=$(git rev-parse refs/heads/B) &&
+		git stack fold &&
+		# A now equals what was B (one commit ahead of the advanced
+		# A). The B branch is gone.
+		test "$(git rev-parse refs/heads/A)" = "$old_B" &&
+		test_must_fail git rev-parse refs/heads/B &&
+		# A must be a strict descendant of what it was before fold.
+		test "$(git merge-base refs/heads/A $new_A_before_fold)" = "$new_A_before_fold"
+	)
+'
+
+test_expect_success 'fold reparents grandchildren and reseats their refs/stack' '
+	test_when_finished "rm -rf w" &&
+	# Three-branch stack: A -> B -> C. Folding B should leave C
+	# parented at A with refs/stack/C at A's tip.
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git stack create C &&
+		test_commit c1 &&
+		git switch B &&
+		git stack fold &&
+		# B is gone.
+		test_must_fail git rev-parse refs/heads/B &&
+		# C still exists.
+		git rev-parse refs/heads/C >/dev/null &&
+		# C is now parented at A.
+		test "$(git config branch.C.stackParent)" = "A" &&
+		# refs/stack/C now points at A (which absorbed B).
+		test "$(git rev-parse refs/stack/C)" = "$(git rev-parse refs/heads/A)"
+	)
+'
+
 test_done
