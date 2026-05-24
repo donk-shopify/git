@@ -399,7 +399,174 @@ struct stack_sequencer_run {
 	 * order of picks does not match the order the user requested.
 	 */
 	const struct strbuf *manual_todo;
+	/*
+	 * C49 plan-file scaffold. branch_being_mutated names the
+	 * refs/heads/<X> the op is logically mutating; pre_branch_oid
+	 * captures that branch's tip before the sequencer ran so abort
+	 * can restore it. Both are optional: when branch_being_mutated
+	 * is NULL no plan file is written (used by sequencer calls that
+	 * are auxiliary -- e.g. inner leaves during restack that share
+	 * the outer op's plan file written by the top-level caller).
+	 */
+	const char *branch_being_mutated;
+	const struct object_id *pre_branch_oid;
 };
+
+/* ------------------------------------------------------------------ */
+/* C49: plan-file helpers ($GIT_DIR/stack-action/<op>)                 */
+/* ------------------------------------------------------------------ */
+
+#define STACK_PLAN_FORMAT_V1 "v1"
+
+struct stack_plan {
+	char *op;
+	char *branch;
+	struct object_id pre_branch_oid;
+	int has_pre_oid;
+};
+
+static void stack_plan_release(struct stack_plan *p)
+{
+	if (!p)
+		return;
+	free(p->op);
+	free(p->branch);
+	memset(p, 0, sizeof(*p));
+}
+
+static char *stack_plan_path(struct repository *repo, const char *op)
+{
+	return repo_git_path(repo, "stack-action/%s", op);
+}
+
+static int stack_plan_write(struct repository *repo,
+			    const char *op,
+			    const char *branch,
+			    const struct object_id *pre_oid)
+{
+	char *dir = repo_git_path(repo, "stack-action");
+	char *path = stack_plan_path(repo, op);
+	struct strbuf buf = STRBUF_INIT;
+	int ret = 0;
+
+	if (safe_create_leading_directories(repo, path)) {
+		ret = error_errno(_("could not create %s"), dir);
+		goto out;
+	}
+	if (mkdir(dir, 0777) && errno != EEXIST) {
+		ret = error_errno(_("could not create %s"), dir);
+		goto out;
+	}
+	strbuf_addstr(&buf, STACK_PLAN_FORMAT_V1 "\n");
+	strbuf_addf(&buf, "op=%s\n", op);
+	strbuf_addf(&buf, "branch=%s\n", branch);
+	if (pre_oid)
+		strbuf_addf(&buf, "pre_branch_oid=%s\n",
+			    oid_to_hex(pre_oid));
+	if (write_in_full(open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666),
+			  buf.buf, buf.len) < 0) {
+		ret = error_errno(_("could not write %s"), path);
+		goto out;
+	}
+out:
+	strbuf_release(&buf);
+	free(dir);
+	free(path);
+	return ret;
+}
+
+static int stack_plan_read(struct repository *repo, const char *op,
+			   struct stack_plan *out)
+{
+	char *path = stack_plan_path(repo, op);
+	struct strbuf buf = STRBUF_INIT;
+	char *p, *eol;
+	int ret = 0;
+
+	memset(out, 0, sizeof(*out));
+	if (strbuf_read_file(&buf, path, 0) < 0) {
+		ret = error_errno(_("could not read %s"), path);
+		goto out;
+	}
+	p = buf.buf;
+	eol = strchr(p, '\n');
+	if (!eol || (eol - p) != (ptrdiff_t)strlen(STACK_PLAN_FORMAT_V1) ||
+	    memcmp(p, STACK_PLAN_FORMAT_V1, strlen(STACK_PLAN_FORMAT_V1))) {
+		ret = error(_("plan file %s has unexpected version header"),
+			    path);
+		goto out;
+	}
+	p = eol + 1;
+	while (*p) {
+		eol = strchrnul(p, '\n');
+		if (starts_with(p, "op=")) {
+			out->op = xmemdupz(p + 3, eol - (p + 3));
+		} else if (starts_with(p, "branch=")) {
+			out->branch = xmemdupz(p + 7, eol - (p + 7));
+		} else if (starts_with(p, "pre_branch_oid=")) {
+			char hex[GIT_MAX_HEXSZ + 1];
+			size_t hl = eol - (p + 15);
+			if (hl <= GIT_MAX_HEXSZ) {
+				memcpy(hex, p + 15, hl);
+				hex[hl] = '\0';
+				if (!get_oid_hex(hex, &out->pre_branch_oid))
+					out->has_pre_oid = 1;
+			}
+		}
+		if (!*eol)
+			break;
+		p = eol + 1;
+	}
+out:
+	strbuf_release(&buf);
+	free(path);
+	return ret;
+}
+
+static int stack_plan_delete(struct repository *repo, const char *op)
+{
+	char *path = stack_plan_path(repo, op);
+	int ret = 0;
+	if (unlink(path) && errno != ENOENT)
+		ret = error_errno(_("could not remove %s"), path);
+	free(path);
+	return ret;
+}
+
+/*
+ * Scan $GIT_DIR/stack-action/ for any pending plan file. Returns the
+ * op name (caller frees) and a fully read stack_plan via *out. Returns
+ * NULL when no plan file is present.
+ */
+static char *stack_plan_find_pending(struct repository *repo,
+				     struct stack_plan *out)
+{
+	char *dir = repo_git_path(repo, "stack-action");
+	DIR *d;
+	struct dirent *de;
+	char *found = NULL;
+
+	memset(out, 0, sizeof(*out));
+	d = opendir(dir);
+	if (!d)
+		goto out_free_dir;
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		found = xstrdup(de->d_name);
+		break;
+	}
+	closedir(d);
+	if (!found)
+		goto out_free_dir;
+	if (stack_plan_read(repo, found, out)) {
+		free(found);
+		found = NULL;
+	}
+out_free_dir:
+	free(dir);
+	return found;
+}
 
 /* ------------------------------------------------------------------ */
 /* C32: custom todo-list helpers                                       */
@@ -543,6 +710,19 @@ static int stack_run_sequencer(struct repository *repo,
 		goto out;
 	}
 
+	/*
+	 * Drop a plan file before invoking the sequencer so abort /
+	 * continue have something to find. The file is removed at the
+	 * tail of this function on success; if the sequencer pauses on
+	 * conflict, the file persists for recovery commands to consume.
+	 */
+	if (run->branch_being_mutated &&
+	    stack_plan_write(repo, run->op_name, run->branch_being_mutated,
+			     run->pre_branch_oid)) {
+		ret = error(_("could not write stack plan file"));
+		goto out;
+	}
+
 	if (run->manual_todo && run->manual_todo->len) {
 		/*
 		 * Use the caller-supplied script verbatim. The caller is
@@ -600,6 +780,9 @@ static int stack_run_sequencer(struct repository *repo,
 	}
 
 out:
+	/* Plan file lives only while a sequencer run is in-flight. */
+	if (!ret && run->branch_being_mutated)
+		stack_plan_delete(repo, run->op_name);
 	replay_opts_release(&replay);
 	todo_list_release(&todo_list);
 	strvec_clear(&script_args);
@@ -744,6 +927,12 @@ static int stack_restack_children(struct repository *repo,
 		run.head_name = head_name.buf;
 		run.update_refs = 1;
 		run.op_name = "restack-children";
+		/*
+		 * For recovery: record the leaf being replayed plus its
+		 * pre-op tip. continue / abort key off this plan file.
+		 */
+		run.branch_being_mutated = leaf_name;
+		run.pre_branch_oid = &child_tip;
 
 		if (stack_run_sequencer(repo, &run)) {
 			free(leaf_ctx.leaf);
@@ -4119,9 +4308,223 @@ out:
 	free(trunk_name);
 	return ret;
 }
-STACK_STUB(stack_continue, "continue")
-STACK_STUB(stack_abort, "abort")
-STACK_STUB(stack_undo, "undo")
+/* ------------------------------------------------------------------ */
+/* C51: continue                                                       */
+/* ------------------------------------------------------------------ */
+
+static int stack_continue(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack continue"), NULL };
+	struct replay_opts replay = REPLAY_OPTS_INIT;
+	struct stack_plan plan;
+	char *op;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	(void)argc;
+	op = stack_plan_find_pending(repo, &plan);
+	if (!op)
+		return error(_("no pending stack operation to continue"));
+
+	replay.action = REPLAY_INTERACTIVE_REBASE;
+	sequencer_init_config(&replay);
+	free(replay.reflog_action);
+	replay.reflog_action = xstrfmt("stack(%s)", op);
+
+	if (sequencer_continue(repo, &replay)) {
+		ret = error(_("sequencer continue failed; resolve "
+			      "conflicts and retry"));
+		goto out;
+	}
+	stack_plan_delete(repo, op);
+out:
+	replay_opts_release(&replay);
+	stack_plan_release(&plan);
+	free(op);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* C53: abort                                                          */
+/* ------------------------------------------------------------------ */
+
+static int stack_abort(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack abort"), NULL };
+	struct replay_opts replay = REPLAY_OPTS_INIT;
+	struct stack_plan plan;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf head_ref = STRBUF_INIT;
+	char *op;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	(void)argc;
+	op = stack_plan_find_pending(repo, &plan);
+	if (!op)
+		return error(_("no pending stack operation to abort"));
+
+	replay.action = REPLAY_INTERACTIVE_REBASE;
+	sequencer_init_config(&replay);
+
+	/*
+	 * sequencer_remove_state tears down $GIT_DIR/rebase-merge and
+	 * (with REPLAY_NONE? -- TODO check) restores HEAD. We do the
+	 * branch-tip restore ourselves from the plan file because the
+	 * sequencer's own state was written with head_name=NULL
+	 * (C25/C31 rationale) so it does not auto-revert the branch.
+	 */
+	if (plan.branch && plan.has_pre_oid) {
+		struct object_id cur;
+		strbuf_addf(&head_ref, "refs/heads/%s", plan.branch);
+		stack_reflog_msg(&msg, "abort", plan.branch);
+		if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
+				  &cur)) {
+			ret = error(_("could not read %s"), head_ref.buf);
+			goto out;
+		}
+		if (refs_update_ref(get_main_ref_store(repo), msg.buf,
+				    head_ref.buf, &plan.pre_branch_oid,
+				    &cur, 0, UPDATE_REFS_DIE_ON_ERR)) {
+			ret = error(_("could not restore %s"), head_ref.buf);
+			goto out;
+		}
+	}
+
+	if (sequencer_remove_state(&replay)) {
+		ret = error(_("could not clean up sequencer state"));
+		goto out;
+	}
+	stack_plan_delete(repo, op);
+
+	/*
+	 * Re-attach HEAD to the branch we just restored. Use a HARD
+	 * reset so the worktree is wiped of any conflict markers left
+	 * over from the paused sequencer; the user explicitly asked
+	 * for abort.
+	 */
+	if (plan.branch) {
+		struct reset_head_opts rh = { 0 };
+		struct strbuf bref = STRBUF_INIT;
+		strbuf_addf(&bref, "refs/heads/%s", plan.branch);
+		rh.branch = bref.buf;
+		rh.oid = &plan.pre_branch_oid;
+		rh.flags = RESET_HEAD_HARD |
+			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		rh.default_reflog_action = "stack";
+		if (reset_head(repo, &rh))
+			ret = error(_("could not switch HEAD back to '%s'"),
+				    plan.branch);
+		strbuf_release(&bref);
+	}
+out:
+	strbuf_release(&head_ref);
+	strbuf_release(&msg);
+	replay_opts_release(&replay);
+	stack_plan_release(&plan);
+	free(op);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* C55: undo                                                           */
+/* ------------------------------------------------------------------ */
+
+struct undo_ctx {
+	const char *branch;
+	struct object_id pre_oid;
+	int found;
+};
+
+static int undo_reflog_cb(const char *refname,
+			  struct object_id *old_oid,
+			  struct object_id *new_oid,
+			  const char *committer,
+			  timestamp_t timestamp,
+			  int tz, const char *msg, void *cb)
+{
+	struct undo_ctx *ctx = cb;
+	(void)refname; (void)committer; (void)timestamp; (void)tz; (void)new_oid;
+	/*
+	 * Walk in reverse-chronological order. The first entry whose
+	 * message starts with "stack(" is the most recent stack
+	 * mutation; its OLD value is the pre-op tip we want to restore.
+	 */
+	if (msg && starts_with(msg, "stack(")) {
+		oidcpy(&ctx->pre_oid, old_oid);
+		ctx->found = 1;
+		return 1; /* stop walking */
+	}
+	return 0;
+}
+
+static int stack_undo(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack undo"), NULL };
+	char *branch = NULL;
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct undo_ctx ctx = { 0 };
+	struct object_id cur;
+	int ret = 0;
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	(void)argc;
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	ctx.branch = branch;
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	/*
+	 * refs_for_each_reflog_ent_reverse returns the callback's
+	 * return value, so a "stop walking" return of 1 looks like an
+	 * error. Ignore the return and key off ctx.found instead.
+	 */
+	refs_for_each_reflog_ent_reverse(get_main_ref_store(repo),
+					 head_ref.buf, undo_reflog_cb,
+					 &ctx);
+	if (!ctx.found) {
+		ret = error(_("no stack mutation found in %s's reflog"),
+			    branch);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf, &cur)) {
+		ret = error(_("could not read %s"), head_ref.buf);
+		goto out;
+	}
+	stack_reflog_msg(&msg, "undo", branch);
+	if (refs_update_ref(get_main_ref_store(repo), msg.buf, head_ref.buf,
+			    &ctx.pre_oid, &cur, 0,
+			    UPDATE_REFS_DIE_ON_ERR)) {
+		ret = 1;
+		goto out;
+	}
+	{
+		/* HARD reset: undo rewinds aggressively per the
+		 * operating-rule 'undo is explicit user intent to
+		 * lose state'. */
+		struct reset_head_opts rh = { 0 };
+		rh.branch = head_ref.buf;
+		rh.oid = &ctx.pre_oid;
+		rh.flags = RESET_HEAD_HARD |
+			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+		rh.default_reflog_action = "stack";
+		if (reset_head(repo, &rh))
+			ret = error(_("failed to refresh worktree for '%s'"),
+				    branch);
+	}
+out:
+	strbuf_release(&head_ref);
+	strbuf_release(&msg);
+	free(branch);
+	return ret;
+}
 /* ------------------------------------------------------------------ */
 /* C57: freeze / unfreeze                                              */
 /* ------------------------------------------------------------------ */

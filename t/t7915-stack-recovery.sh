@@ -7,8 +7,10 @@ export GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME
 
 . ./test-lib.sh
 
-# Build a linear stack with a known conflict between A and main.
-# A diverges main:a.t. modify on A with a conflicting edit will pause.
+# Build a linear stack with a known conflict between A and B.
+# A and B both edit a.t. modify on A rewrites A; the subsequent
+# restack of B onto the rewritten A fails because B's patch
+# (A-v1 -> B-v1) does not apply onto A-v2.
 setup_conflict () {
 	git init "$1" &&
 	(
@@ -21,13 +23,14 @@ setup_conflict () {
 		echo A-v1 >a.t &&
 		git add a.t &&
 		git commit -q -m a1 &&
-		git switch main &&
-		# Diverge the trunk so a future amend on A creates a
-		# conflict against itself when we restack.
-		echo trunk-v2 >a.t &&
+		git stack create B &&
+		echo B-v1 >a.t &&
 		git add a.t &&
-		git commit -q -m drift &&
-		git switch A
+		git commit -q -m b1 &&
+		git switch A &&
+		# Stage the conflicting amend; the caller invokes modify.
+		echo A-v2 >a.t &&
+		git add a.t
 	)
 }
 
@@ -40,14 +43,13 @@ test_expect_success 'sequencer-running ops leave a stack-action plan file' '
 	setup_conflict w &&
 	(
 		cd w &&
-		# Trigger a conflict via a contentious amend.
-		echo A-conflict >a.t &&
-		git add a.t &&
-		# This will pause the sequencer on conflict because the
-		# parent (main) moved underneath us.
+		# modify rewrites A then tries to restack B; the
+		# restack pauses on conflict.
 		test_must_fail git stack modify 2>err &&
-		test -f .git/stack-action/modify &&
-		head -n 1 .git/stack-action/modify >hdr &&
+		# The restack of B writes the plan file under
+		# restack-children.
+		test -f .git/stack-action/restack-children &&
+		head -n 1 .git/stack-action/restack-children >hdr &&
 		test "$(cat hdr)" = "v1"
 	)
 '
@@ -61,15 +63,13 @@ test_expect_success 'continue finishes a paused sequencer run' '
 	setup_conflict w &&
 	(
 		cd w &&
-		echo A-conflict >a.t &&
-		git add a.t &&
 		test_must_fail git stack modify &&
 		# Resolve the conflict and let stack continue finish.
 		echo resolved >a.t &&
 		git add a.t &&
 		git stack continue &&
 		# After continue, plan file should be gone.
-		test_path_is_missing .git/stack-action/modify
+		test_path_is_missing .git/stack-action/restack-children
 	)
 '
 
@@ -82,15 +82,11 @@ test_expect_success 'abort restores branch tip and clears plan file' '
 	setup_conflict w &&
 	(
 		cd w &&
-		orig_A=$(git rev-parse refs/heads/A) &&
-		echo A-conflict >a.t &&
-		git add a.t &&
+		orig_B=$(git rev-parse refs/heads/B) &&
 		test_must_fail git stack modify &&
 		git stack abort &&
-		test "$(git rev-parse refs/heads/A)" = "$orig_A" &&
-		test_path_is_missing .git/stack-action/modify &&
-		# A rebase-merge dir is also cleaned up by the
-		# underlying sequencer_remove_state.
+		test "$(git rev-parse refs/heads/B)" = "$orig_B" &&
+		test_path_is_missing .git/stack-action/restack-children &&
 		test_path_is_missing .git/rebase-merge
 	)
 '
@@ -109,14 +105,11 @@ test_expect_success 'undo rewinds the last stack mutation via reflog' '
 		git stack create A &&
 		test_commit a1 &&
 		pre=$(git rev-parse refs/heads/A) &&
-		# A trivial amend on A is a stack mutation that gets a
-		# stack(modify): A reflog entry.
+		# Use git stack modify to perform a real stack mutation.
+		# The mutation tags the reflog with stack(modify): A.
 		echo extra >a.t &&
 		git add a.t &&
-		git commit --amend --no-edit -q &&
-		# Tag the amend so undo treats it like a stack op by
-		# explicitly retagging the reflog.
-		git update-ref -m "stack(modify): A" refs/heads/A HEAD &&
+		git stack modify &&
 		post=$(git rev-parse refs/heads/A) &&
 		test "$pre" != "$post" &&
 		git stack undo &&

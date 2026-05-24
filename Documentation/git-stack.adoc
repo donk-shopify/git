@@ -376,8 +376,30 @@ driver, which lands in C23 of the implementation plan; until then,
 'abort'::
 	Cancel a paused stack operation.
 
+'continue'::
+	Resume a stack operation that paused on conflict. Reads the
+	plan file at `$GIT_DIR/stack-action/<op>`, runs
+	`sequencer_continue` with `replay.reflog_action = stack(<op>)`,
+	and removes the plan file on success. Refuses if no plan file
+	is present.
+
+'abort'::
+	Abandon a paused stack operation. Restores the recorded
+	`branch_being_mutated` to its `pre_branch_oid` (both read from
+	the plan file), then calls `sequencer_remove_state` to tear
+	down `$GIT_DIR/rebase-merge`, deletes the plan file, and HARD-
+	resets the worktree to the restored tip so any conflict
+	markers from the paused sequencer are wiped. Refuses if no
+	plan file is present.
+
 'undo'::
-	Roll back the last stack mutation by walking the reflog.
+	Roll back the last stack mutation on the current branch by
+	walking its reflog for the most recent entry whose message
+	starts with `stack(`. The old-value of that entry becomes the
+	new tip; a HARD reset wipes any in-flight worktree changes
+	since the operating-rule says undo is explicit user intent to
+	lose state. No plan file involvement (the reflog is the
+	source of truth).
 
 'freeze' [<branch>]::
 	Set `stack.frozen.<branch>` = `true` (defaults to the current
