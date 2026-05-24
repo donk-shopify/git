@@ -294,4 +294,118 @@ test_expect_success 'fold reparents grandchildren and reseats their refs/stack' 
 	)
 '
 
+# -------------------------------------------------------------------
+# restack (C30 tests / C31 implementation)
+# -------------------------------------------------------------------
+
+# Build a linear A -> B -> C stack where A diverges from main's tip so
+# refs/stack/B and refs/stack/C are stale relative to A's current
+# position.  Then restacking should advance every descendant of A onto
+# A's tip while moving each refs/stack/* exactly once.
+setup_linear_stack_with_drift () {
+	git init "$1" &&
+	(
+		cd "$1" &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git stack create C &&
+		test_commit c1 &&
+		# Drift: switch back to A, amend a1 so B and C are no
+		# longer parented at A's current tip.
+		git switch A &&
+		echo drift >>a1.t &&
+		git add a1.t
+	)
+}
+
+test_expect_success 'restack on a linear stack replays every descendant onto current parents' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_stack_with_drift w &&
+	(
+		cd w &&
+		# Use `modify` to advance A (this also restacks descendants
+		# already, but we want to confirm a standalone restack works
+		# on a stale stack too). Roll the drift back into a fresh
+		# stale state by using a plain commit --amend.
+		git commit --amend --no-edit -q &&
+		new_A=$(git rev-parse refs/heads/A) &&
+		# refs/stack/B and refs/stack/C are still at the OLD A tip.
+		test "$(git rev-parse refs/stack/B)" != "$new_A" &&
+		test "$(git rev-parse refs/stack/C)" != "$new_A" &&
+		# Now restack.
+		git stack restack &&
+		# After restack, B and C are descendants of new A.
+		test "$(git rev-parse refs/stack/B)" = "$new_A" &&
+		test "$(git rev-parse refs/heads/B^)" = "$new_A" &&
+		# C is a descendant of the new B.
+		new_B=$(git rev-parse refs/heads/B) &&
+		test "$(git rev-parse refs/stack/C)" = "$new_B" &&
+		test "$(git rev-parse refs/heads/C^)" = "$new_B"
+	)
+'
+
+test_expect_success 'restack tags each refs/stack reflog entry with stack(restack-children)' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_stack_with_drift w &&
+	(
+		cd w &&
+		git commit --amend --no-edit -q &&
+		git stack restack &&
+		# Every descendant refs/stack/* has a top reflog entry whose
+		# message reaches stack(restack-children).
+		git reflog refs/stack/B | head -1 | grep -q "stack(restack-children)" &&
+		git reflog refs/stack/C | head -1 | grep -q "stack(restack-children)"
+	)
+'
+
+test_expect_success 'restack on a diamond stack handles each leaf chain' '
+	test_when_finished "rm -rf w" &&
+	# A -> B; A -> C. Diamond shape with two leaves from A.
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		git stack create C &&
+		test_commit c1 &&
+		# Drift A.
+		git switch A &&
+		echo drift >>a1.t &&
+		git add a1.t &&
+		git commit --amend --no-edit -q &&
+		new_A=$(git rev-parse refs/heads/A) &&
+		git stack restack &&
+		# Both leaves restacked onto new A.
+		test "$(git rev-parse refs/heads/B^)" = "$new_A" &&
+		test "$(git rev-parse refs/heads/C^)" = "$new_A" &&
+		test "$(git rev-parse refs/stack/B)" = "$new_A" &&
+		test "$(git rev-parse refs/stack/C)" = "$new_A"
+	)
+'
+
+test_expect_success 'restack is a no-op when every descendant already sits on its parent tip' '
+	test_when_finished "rm -rf w" &&
+	setup_two_branch_stack w &&
+	(
+		cd w &&
+		# Already in sync (B was created on the current A tip).
+		git switch A &&
+		old_A=$(git rev-parse refs/heads/A) &&
+		old_B=$(git rev-parse refs/heads/B) &&
+		git stack restack &&
+		test "$old_A" = "$(git rev-parse refs/heads/A)" &&
+		test "$old_B" = "$(git rev-parse refs/heads/B)" &&
+		test "$old_A" = "$(git rev-parse refs/stack/B)"
+	)
+'
+
 test_done
