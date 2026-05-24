@@ -89,11 +89,18 @@ Writes two values to the repository's local config:
 +
 Without `--reinit`, refuses to run if `stack.trunk` is already set.
 
-'track'::
-	Record `<branch>`'s parent branch.
+'track' [<branch>] --parent <parent>::
+	Record `<parent>` as `<branch>`'s parent (defaulting to the
+	current branch). Writes `branch.<branch>.stackParent` and
+	`refs/stack/<branch>` atomically (config first, ref-tx second).
+	Refuses if `<parent>` does not resolve to a local branch or if
+	the assignment would close a cycle in the recorded parent graph.
 
-'untrack'::
-	Forget `<branch>`'s parent.
+'untrack' [--force] [<branch>]::
+	Forget `<branch>`'s parent: delete `refs/stack/<branch>` and
+	clear `branch.<branch>.stackParent`. Refuses when other
+	tracked branches still record `<branch>` as their parent unless
+	`--force` is passed.
 
 'parent'::
 	Print `<branch>`'s recorded parent.
@@ -180,7 +187,11 @@ this category are:
 	that `git rebase --update-refs` will carry through a rebase in
 	addition to `refs/heads/`. `git stack init` adds `refs/stack/`
 	so base anchors travel with their parents automatically.
-* `branch.<name>.stackParent` — written by `git stack track`.
+`branch.<name>.stackParent`::
+	Parent branch name (e.g. `main`). Written by `git stack track`
+	and cleared by `git stack untrack`. Names are insensitive to
+	history rewrites; the matching commit-valued anchor lives in
+	`refs/stack/<name>`.
 * `stack.frozen.<name>` — written by `git stack freeze` /
   `git stack unfreeze`.
 

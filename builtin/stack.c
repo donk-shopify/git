@@ -44,7 +44,6 @@ static void stack_reflog_msg(struct strbuf *out, const char *op,
  */
 
 /* Read branch.<branch>.stackParent into *out. Caller frees. */
-MAYBE_UNUSED
 static int stack_schema_read_parent(struct repository *repo,
 				    const char *branch, char **out)
 {
@@ -71,7 +70,6 @@ static int stack_schema_read_parent(struct repository *repo,
  * transaction commit second, so a crash leaves either no change or a
  * recoverable config-only state that re-running track/untrack reconciles.
  */
-MAYBE_UNUSED
 static int stack_schema_write(struct repository *repo,
 			      const char *branch,
 			      const char *parent_name,
@@ -123,7 +121,6 @@ out:
  * Inverse of stack_schema_write: clear branch.<branch>.stackParent and
  * delete refs/stack/<branch>. Same atomicity ordering.
  */
-MAYBE_UNUSED
 static int stack_schema_clear(struct repository *repo,
 			      const char *branch,
 			      const char *op)
@@ -176,7 +173,6 @@ out:
  * `branch`. Returns 1 if a cycle would result from making
  * `candidate_parent` the parent of `branch`, 0 otherwise.
  */
-MAYBE_UNUSED
 static int stack_detect_cycle(struct repository *repo, const char *branch,
 			      const char *candidate_parent)
 {
@@ -217,7 +213,6 @@ static int stack_iter_cb(const struct reference *ref, void *cb_data)
  * Visit every tracked branch (every ref under refs/stack/) and call `cb`
  * with the branch's short name.
  */
-MAYBE_UNUSED
 static int stack_for_each_tracked_branch(struct repository *repo,
 					 int (*cb)(const char *branch,
 						   void *data),
@@ -359,8 +354,136 @@ out:
 	strbuf_release(&trunk_ref);
 	return ret;
 }
-STACK_STUB(stack_track, "track")
-STACK_STUB(stack_untrack, "untrack")
+/* ------------------------------------------------------------------ */
+/* C8: track / untrack                                                 */
+/* ------------------------------------------------------------------ */
+
+static const char *current_branch_name(struct repository *repo)
+{
+	int flags = 0;
+	const char *full = refs_resolve_ref_unsafe(get_main_ref_store(repo),
+						   "HEAD",
+						   RESOLVE_REF_READING,
+						   NULL, &flags);
+	if (!full || !(flags & REF_ISSYMREF))
+		return NULL;
+	if (skip_prefix(full, "refs/heads/", &full))
+		return full;
+	return NULL;
+}
+
+static int resolve_branch_tip(struct repository *repo, const char *branch,
+			      struct object_id *oid)
+{
+	struct strbuf full = STRBUF_INIT;
+	int ret;
+
+	strbuf_addf(&full, "refs/heads/%s", branch);
+	ret = refs_read_ref(get_main_ref_store(repo), full.buf, oid);
+	strbuf_release(&full);
+	return ret;
+}
+
+struct child_check_ctx {
+	const char *target;
+	struct repository *repo;
+	int count;
+};
+
+static int child_check_cb(const char *branch, void *data)
+{
+	struct child_check_ctx *c = data;
+	char *p = NULL;
+
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p) {
+		if (!strcmp(p, c->target))
+			c->count++;
+	}
+	free(p);
+	return 0;
+}
+
+static int stack_track(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *parent = NULL;
+	struct option opts[] = {
+		OPT_STRING('p', "parent", &parent, N_("branch"),
+			   N_("parent branch name")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack track [<branch>] --parent <parent>"),
+		NULL,
+	};
+	const char *branch;
+	struct object_id parent_oid;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc > 1)
+		usage_with_options(usage, opts);
+	if (!parent)
+		return error(_("--parent is required"));
+
+	if (argc == 1)
+		branch = argv[0];
+	else {
+		branch = current_branch_name(repo);
+		if (!branch)
+			return error(_("could not determine current branch"));
+	}
+
+	if (!strcmp(branch, parent))
+		return error(_("a branch cannot be its own parent"));
+
+	if (resolve_branch_tip(repo, parent, &parent_oid))
+		return error(_("parent branch '%s' does not exist"), parent);
+
+	if (stack_detect_cycle(repo, branch, parent))
+		return error(_("refusing to introduce a cycle in the stack"));
+
+	return stack_schema_write(repo, branch, parent, &parent_oid, "track");
+}
+
+static int stack_untrack(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	int force = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "force", &force,
+			 N_("untrack even if children still reference this branch")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack untrack [--force] [<branch>]"),
+		NULL,
+	};
+	const char *branch;
+	struct child_check_ctx ctx = { .repo = repo };
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc > 1)
+		usage_with_options(usage, opts);
+
+	if (argc == 1)
+		branch = argv[0];
+	else {
+		branch = current_branch_name(repo);
+		if (!branch)
+			return error(_("could not determine current branch"));
+	}
+
+	if (!force) {
+		ctx.target = branch;
+		stack_for_each_tracked_branch(repo, child_check_cb, &ctx);
+		if (ctx.count)
+			return error(_("refusing to untrack '%s' while %d "
+				      "children still reference it; pass "
+				      "--force to override"), branch, ctx.count);
+	}
+
+	return stack_schema_clear(repo, branch, "untrack");
+}
 STACK_STUB(stack_parent, "parent")
 STACK_STUB(stack_children, "children")
 STACK_STUB(stack_create, "create")
