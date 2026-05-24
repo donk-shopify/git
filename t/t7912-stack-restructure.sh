@@ -95,4 +95,66 @@ test_expect_success 'move refuses when --to would create a cycle' '
 	)
 '
 
+# -------------------------------------------------------------------
+# move --only (C35 tests / C36 implementation)
+# -------------------------------------------------------------------
+
+# Move --only's contract per research \xc2\xa73.3: refs/stack/<c> for each
+# child of the moved branch must keep pointing at the moved branch's
+# OLD tip (so a subsequent `git stack restack` replays only <c>'s
+# own commits, not the moved branch's commits as well).
+test_expect_success 'move --only leaves descendant refs/stack pointing at B old tip' '
+	test_when_finished "rm -rf w" &&
+	setup_move_fixture w &&
+	(
+		cd w &&
+		git switch A &&
+		B_old_tip=$(git rev-parse refs/heads/B) &&
+		A_old_tip=$(git rev-parse refs/heads/A) &&
+		# refs/stack/B before move equals A old tip (B was created
+		# on A).
+		test "$(git rev-parse refs/stack/B)" = "$A_old_tip" &&
+		git stack move --to X --only &&
+		# A was moved (its commits replayed onto X).
+		test "$(git config branch.A.stackparent)" = "X" &&
+		test "$(git rev-parse refs/heads/A^)" = "$(git rev-parse refs/heads/X)" &&
+		test "$(git rev-parse refs/stack/A)" = "$(git rev-parse refs/heads/X)" &&
+		# B was NOT moved. Its commits still parented at A old tip.
+		test "$(git rev-parse refs/heads/B)" = "$B_old_tip" &&
+		test "$(git rev-parse refs/heads/B^)" = "$A_old_tip" &&
+		# Critical: refs/stack/B still points at A OLD tip, not new.
+		test "$(git rev-parse refs/stack/B)" = "$A_old_tip" &&
+		test "$(git rev-parse refs/stack/B)" != "$(git rev-parse refs/heads/A)"
+	)
+'
+
+test_expect_success 'after move --only a follow-up restack replays only descendant commits' '
+	test_when_finished "rm -rf w" &&
+	setup_move_fixture w &&
+	(
+		cd w &&
+		git switch A &&
+		B_old_tip=$(git rev-parse refs/heads/B) &&
+		git stack move --to X --only &&
+		git switch B &&
+		old_B=$(git rev-parse refs/heads/B) &&
+		git stack restack &&
+		# B was replayed onto the new A.
+		test "$(git rev-parse refs/heads/B)" != "$old_B" &&
+		test "$(git rev-parse refs/heads/B^)" = "$(git rev-parse refs/heads/A)" &&
+		test "$(git rev-parse refs/stack/B)" = "$(git rev-parse refs/heads/A)"
+	)
+'
+
+test_expect_success 'move --only restores HEAD to the moved branch' '
+	test_when_finished "rm -rf w" &&
+	setup_move_fixture w &&
+	(
+		cd w &&
+		git switch A &&
+		git stack move --to X --only &&
+		test "$(git symbolic-ref HEAD)" = "refs/heads/A"
+	)
+'
+
 test_done
