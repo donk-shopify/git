@@ -121,9 +121,15 @@ Subcommands accept `--porcelain` to emit a tab-separated, one-record-
 per-line format suitable for piping into external tools. Each
 subcommand documents its column layout in its COMMANDS entry.
 
-'create'::
-	Create a new branch on top of the current one and record the
-	relationship.
+'create' <name>::
+	Create `<name>` on top of the current branch, record
+	`branch.<name>.stackParent` = current and `refs/stack/<name>` =
+	HEAD, switch HEAD to `<name>`, and (if the index has staged
+	changes relative to HEAD) commit them in-place on the new
+	branch via `write_index_as_tree` + `commit_tree_extended`.
+	The ref + stack creates land in a single ref transaction so a
+	crash mid-create leaves either no change or a fully created
+	branch.
 
 'modify'::
 	Amend the current branch (or add a commit) and replay

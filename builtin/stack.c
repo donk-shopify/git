@@ -2,17 +2,22 @@
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
 #include "builtin.h"
+#include "cache-tree.h"
+#include "commit.h"
 #include "config.h"
 #include "gettext.h"
 #include "hex.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
+#include "read-cache-ll.h"
 #include "refs.h"
+#include "repository.h"
 #include "reset.h"
 #include "strbuf.h"
 #include "string-list.h"
 #include "strmap.h"
+#include "tree.h"
 
 static char const * const builtin_stack_usage[] = {
 	N_("git stack <subcommand> [<options>]"),
@@ -238,7 +243,6 @@ static int stack_for_each_tracked_branch(struct repository *repo,
  * builtin/checkout.c's `switch_branches` does for a normal branch
  * switch (research \xc2\xa74 "checkout"/"create").
  */
-MAYBE_UNUSED
 static int stack_switch_worktree(struct repository *repo, const char *target)
 {
 	struct strbuf full = STRBUF_INIT;
@@ -703,7 +707,126 @@ static int stack_children(int argc, const char **argv, const char *prefix,
 	return 0;
 }
 
-STACK_STUB(stack_create, "create")
+/* ------------------------------------------------------------------ */
+/* C14: create                                                         */
+/* ------------------------------------------------------------------ */
+
+static int stack_create(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack create <name>"),
+		NULL,
+	};
+	const char *name;
+	const char *current;
+	struct strbuf err = STRBUF_INIT;
+	struct strbuf new_heads = STRBUF_INIT;
+	struct strbuf new_stack = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct object_id head_oid;
+	int ret = 0;
+	int has_staged;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	name = argv[0];
+
+	current = current_branch_name(repo);
+	if (!current)
+		return error(_("could not determine current branch"));
+	if (!strcmp(current, name))
+		return error(_("branch '%s' is the current branch"), name);
+
+	if (refs_read_ref(get_main_ref_store(repo), "HEAD", &head_oid))
+		return error(_("could not resolve HEAD"));
+
+	strbuf_addf(&new_heads, "refs/heads/%s", name);
+	strbuf_addf(&new_stack, "%s%s", STACK_REF_PREFIX, name);
+	stack_reflog_msg(&msg, "create", name);
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_update(tx, new_heads.buf, &head_oid, null_oid(the_hash_algo),
+				   NULL, NULL, 0, msg.buf, &err) ||
+	    ref_transaction_update(tx, new_stack.buf, &head_oid, null_oid(the_hash_algo),
+				   NULL, NULL, 0, msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	if (stack_schema_write(repo, name, current, &head_oid, "create")) {
+		ret = 1;
+		goto out;
+	}
+
+	if (stack_switch_worktree(repo, name)) {
+		ret = 1;
+		goto out;
+	}
+
+	/*
+	 * If there are staged changes after the switch, fold them into
+	 * an in-place commit on the new branch via
+	 * write_index_as_tree + commit_tree_extended.
+	 */
+	repo_read_index(repo);
+	has_staged = repo_index_has_changes(repo, NULL, NULL);
+	if (has_staged) {
+		struct object_id tree_oid, new_commit;
+		struct commit_list *parents = NULL;
+		char *idx_path = repo_git_path(repo, "index");
+		struct commit *parent_commit;
+
+		if (write_index_as_tree(&tree_oid, repo->index, idx_path,
+					WRITE_TREE_SILENT, NULL)) {
+			ret = error(_("failed to write tree from index"));
+			free(idx_path);
+			goto out;
+		}
+		free(idx_path);
+
+		parent_commit = lookup_commit_reference(repo, &head_oid);
+		if (!parent_commit) {
+			ret = error(_("could not look up parent commit"));
+			goto out;
+		}
+		commit_list_insert(parent_commit, &parents);
+
+		if (commit_tree_extended(name, strlen(name), &tree_oid,
+					 parents, &new_commit, NULL,
+					 NULL, NULL, NULL)) {
+			free_commit_list(parents);
+			ret = error(_("failed to create commit"));
+			goto out;
+		}
+		free_commit_list(parents);
+
+		if (refs_update_ref(get_main_ref_store(repo), msg.buf,
+				    new_heads.buf, &new_commit, &head_oid,
+				    0, UPDATE_REFS_DIE_ON_ERR)) {
+			ret = 1;
+			goto out;
+		}
+		if (stack_switch_worktree(repo, name)) {
+			ret = 1;
+			goto out;
+		}
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&err);
+	strbuf_release(&new_heads);
+	strbuf_release(&new_stack);
+	strbuf_release(&msg);
+	return ret;
+}
 STACK_STUB(stack_modify, "modify")
 STACK_STUB(stack_squash, "squash")
 STACK_STUB(stack_fold, "fold")
