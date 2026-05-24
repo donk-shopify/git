@@ -102,11 +102,23 @@ Without `--reinit`, refuses to run if `stack.trunk` is already set.
 	tracked branches still record `<branch>` as their parent unless
 	`--force` is passed.
 
-'parent'::
-	Print `<branch>`'s recorded parent.
+'parent' [--porcelain] [<branch>]::
+	Print `<branch>`'s recorded parent (defaulting to the current
+	branch). Exits 1 if the branch is not tracked. With
+	`--porcelain`, the output is a single tab-separated record
+	`<branch>\t<parent>` instead of the bare parent name.
 
-'children'::
-	List the branches that record `<branch>` as their parent.
+'children' [--porcelain] [<branch>]::
+	List every tracked branch that records `<branch>` as its
+	parent.
+
+
+PORCELAIN OUTPUT
+----------------
+
+Subcommands accept `--porcelain` to emit a tab-separated, one-record-
+per-line format suitable for piping into external tools. Each
+subcommand documents its column layout in its COMMANDS entry.
 
 'create'::
 	Create a new branch on top of the current one and record the

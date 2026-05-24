@@ -484,7 +484,54 @@ static int stack_untrack(int argc, const char **argv, const char *prefix,
 
 	return stack_schema_clear(repo, branch, "untrack");
 }
-STACK_STUB(stack_parent, "parent")
+/* ------------------------------------------------------------------ */
+/* C10: parent                                                         */
+/* ------------------------------------------------------------------ */
+
+static int stack_parent(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int porcelain = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "porcelain", &porcelain,
+			 N_("machine-readable output")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack parent [--porcelain] [<branch>]"),
+		NULL,
+	};
+	const char *branch;
+	char *parent = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc > 1)
+		usage_with_options(usage, opts);
+
+	if (argc == 1)
+		branch = argv[0];
+	else {
+		branch = current_branch_name(repo);
+		if (!branch)
+			return error(_("could not determine current branch"));
+	}
+
+	if (stack_schema_read_parent(repo, branch, &parent) || !parent) {
+		ret = 1;
+		goto out;
+	}
+
+	if (porcelain)
+		printf("%s\t%s\n", branch, parent);
+	else
+		puts(parent);
+
+out:
+	free(parent);
+	return ret;
+}
+
 STACK_STUB(stack_children, "children")
 STACK_STUB(stack_create, "create")
 STACK_STUB(stack_modify, "modify")
