@@ -168,8 +168,32 @@ The branch ref update is reflog-tagged `stack(squash)`; descendant
 replays are reflog-tagged `stack(restack-children)`. HEAD is restored
 to the squashed branch after the replay. Refuses on a frozen branch.
 
-'fold'::
-	Merge the current branch into its parent, reseat descendants.
+'fold' [--keep]::
+	Absorb the current branch into its recorded stack parent and
+	reseat every direct child onto the parent. Two paths:
++
+* fast path -- when the parent's tip is already an ancestor of the
+  current branch's tip, the parent ref is fast-forwarded to the
+  branch's tip. No commits are rewritten.
+* sequencer path -- otherwise the current branch's
+  `refs/stack/<B>..<B-tip>` range is replayed onto the parent's
+  current tip via the sequencer, then the parent is fast-forwarded
+  to the replayed tip.
++
+After the chosen path runs, the folded branch's `refs/heads/<B>`
+and `refs/stack/<B>` are deleted (unless `--keep` is given, which
+preserves `refs/heads/<B>` but still clears the stack metadata) and
+`branch.<B>.stackParent` is removed. Every direct child of the
+folded branch has its `branch.<c>.stackParent` rewritten to name the
+parent, and its `refs/stack/<c>` reseated at the parent's new tip.
+All ref updates ride in a single transaction; the config writes
+happen first per the atomic-write rule.
++
+HEAD is symref'd to `refs/heads/<parent>` before the ref
+transaction commits so deleting `refs/heads/<B>` does not leave HEAD
+dangling. The worktree already matches the new parent tip in both
+paths, so no `unpack-trees` runs in the fast path. Refuses on a
+frozen branch or frozen parent.
 
 'split'::
 	Cut history or working tree into multiple chained branches.

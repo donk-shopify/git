@@ -1499,7 +1499,274 @@ out:
 	return ret;
 }
 
-STACK_STUB(stack_fold, "fold")
+/* ------------------------------------------------------------------ */
+/* C29: fold                                                           */
+/* ------------------------------------------------------------------ */
+
+struct fold_collect_ctx {
+	struct repository *repo;
+	const char *target;
+	struct string_list *children;
+};
+
+static int fold_collect_children_cb(const char *branch, void *data)
+{
+	struct fold_collect_ctx *c = data;
+	char *p = NULL;
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
+	    !strcmp(p, c->target))
+		string_list_append(c->children, branch);
+	free(p);
+	return 0;
+}
+
+static int stack_fold(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	int keep = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "keep", &keep,
+			 N_("preserve the folded branch ref after folding")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack fold [--keep]"),
+		NULL,
+	};
+	char *branch = NULL;
+	char *parent = NULL;
+	struct strbuf parent_heads = STRBUF_INIT;
+	struct strbuf branch_heads = STRBUF_INIT;
+	struct strbuf branch_stack = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct object_id parent_tip, branch_tip, branch_base;
+	struct commit *parent_commit, *branch_commit;
+	struct string_list children = STRING_LIST_INIT_DUP;
+	struct ref_transaction *tx = NULL;
+	int i;
+	int needs_replay;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+
+	if (stack_schema_read_parent(repo, branch, &parent) || !parent) {
+		ret = error(_("branch '%s' has no recorded stack parent"),
+			    branch);
+		goto out;
+	}
+	if (stack_assert_not_frozen(repo, parent)) {
+		ret = 1;
+		goto out;
+	}
+
+	strbuf_addf(&parent_heads, "refs/heads/%s", parent);
+	strbuf_addf(&branch_heads, "refs/heads/%s", branch);
+	strbuf_addf(&branch_stack, "%s%s", STACK_REF_PREFIX, branch);
+
+	if (refs_read_ref(get_main_ref_store(repo), parent_heads.buf,
+			  &parent_tip)) {
+		ret = error(_("parent '%s' is not a local branch"), parent);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), branch_heads.buf,
+			  &branch_tip)) {
+		ret = error(_("could not read '%s'"), branch_heads.buf);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), branch_stack.buf,
+			  &branch_base)) {
+		ret = error(_("could not read '%s'"), branch_stack.buf);
+		goto out;
+	}
+	parent_commit = lookup_commit_reference(repo, &parent_tip);
+	branch_commit = lookup_commit_reference(repo, &branch_tip);
+	if (!parent_commit || !branch_commit) {
+		ret = error(_("could not look up parent/branch commits"));
+		goto out;
+	}
+
+	/*
+	 * Decide which fold path to take.
+	 *
+	 * Fast path: the parent's tip is an ancestor of the branch's tip.
+	 *   This is the common case where the parent has not advanced past
+	 *   where the branch was created (or where a prior restack
+	 *   re-anchored the branch on the current parent tip). We can just
+	 *   advance the parent ref to the branch's tip in the same tx that
+	 *   deletes the branch's metadata.
+	 *
+	 * Sequencer path: the parent has advanced past where the branch
+	 *   was created and the branch's commits do not include the
+	 *   parent's tip. We must replay <branch-base>..<branch-tip> onto
+	 *   the parent's current tip, then advance the parent to the
+	 *   replayed tip.
+	 */
+	needs_replay =
+		!repo_in_merge_bases(repo, parent_commit, branch_commit);
+
+	if (needs_replay) {
+		struct stack_sequencer_run run = { 0 };
+		struct object_id new_branch_tip;
+
+		run.onto = parent_commit;
+		run.onto_name = parent;
+		run.base = branch_base;
+		run.leaf = branch_tip;
+		run.head_name = branch_heads.buf;
+		run.update_refs = 1;
+		run.op_name = "fold";
+		if (stack_run_sequencer(repo, &run)) {
+			ret = error(_("failed to replay '%s' onto '%s'"),
+				    branch, parent);
+			goto out;
+		}
+		/* Re-read the branch tip after the sequencer rewrote it. */
+		if (refs_read_ref(get_main_ref_store(repo),
+				  branch_heads.buf, &new_branch_tip)) {
+			ret = error(_("could not re-read '%s' after replay"),
+				    branch_heads.buf);
+			goto out;
+		}
+		oidcpy(&branch_tip, &new_branch_tip);
+	}
+
+	/* Collect children of `branch` for atomic reparent. */
+	{
+		struct fold_collect_ctx fc = { .repo = repo, .target = branch,
+					      .children = &children };
+		stack_for_each_tracked_branch(repo, fold_collect_children_cb,
+					      &fc);
+	}
+
+	/* Config writes (children's stackParent, then clear branch's). */
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		for (i = 0; i < children.nr; i++) {
+			const char *c = children.items[i].string;
+			char *key = xstrfmt("branch.%s.stackparent", c);
+			if (repo_config_set_in_file_gently(repo, cfg_file,
+							   key, NULL,
+							   parent) < 0) {
+				ret = error(_("failed to update %s"), key);
+				free(key);
+				free(cfg_file);
+				goto out;
+			}
+			free(key);
+		}
+		{
+			char *key = xstrfmt("branch.%s.stackparent", branch);
+			(void)repo_config_set_in_file_gently(repo, cfg_file,
+							     key, NULL, NULL);
+			free(key);
+		}
+		free(cfg_file);
+	}
+
+	/*
+	 * Move HEAD off the branch being deleted before the ref-tx so that
+	 * deleting refs/heads/<branch> does not leave HEAD pointing at a
+	 * dangling symref. In both fold paths the worktree already matches
+	 * `branch_tip` (the strict-ancestor case rewrote nothing; the
+	 * sequencer path left the worktree at the rebased leaf, which the
+	 * sequencer guarantees equals the new branch tip). So we only
+	 * rewrite the HEAD symref -- no unpack-trees needed.
+	 *
+	 * After the ref-tx commits, refs/heads/<parent> equals branch_tip,
+	 * so HEAD -> refs/heads/<parent> resolves correctly.
+	 */
+	if (refs_update_symref(get_main_ref_store(repo), "HEAD",
+			       parent_heads.buf, "stack: fold")) {
+		ret = error(_("could not switch HEAD to '%s'"), parent);
+		goto out;
+	}
+
+	/* Ref transaction: advance parent, delete branch refs, reseat
+	 * each child's refs/stack/. All in one shot. */
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref transaction: %s"),
+			    err.buf);
+		goto out;
+	}
+
+	stack_reflog_msg(&msg, "fold", parent);
+	if (ref_transaction_update(tx, parent_heads.buf, &branch_tip,
+				   &parent_tip, NULL, NULL, 0,
+				   msg.buf, &err)) {
+		ret = error(_("ref-tx parent update failed: %s"), err.buf);
+		goto out;
+	}
+	if (!keep) {
+		strbuf_reset(&msg);
+		stack_reflog_msg(&msg, "fold", branch);
+		if (ref_transaction_delete(tx, branch_heads.buf, &branch_tip,
+					   NULL, 0, msg.buf, &err)) {
+			ret = error(_("ref-tx branch delete failed: %s"),
+				    err.buf);
+			goto out;
+		}
+	}
+	strbuf_reset(&msg);
+	stack_reflog_msg(&msg, "fold", branch);
+	if (ref_transaction_delete(tx, branch_stack.buf, &branch_base,
+				   NULL, 0, msg.buf, &err)) {
+		ret = error(_("ref-tx stack-ref delete failed: %s"), err.buf);
+		goto out;
+	}
+	for (i = 0; i < children.nr; i++) {
+		const char *c = children.items[i].string;
+		struct strbuf cref = STRBUF_INIT;
+		struct object_id old_child_base;
+		strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX, c);
+		if (refs_read_ref(get_main_ref_store(repo), cref.buf,
+				  &old_child_base)) {
+			strbuf_release(&cref);
+			ret = error(_("could not read '%s'"), cref.buf);
+			goto out;
+		}
+		strbuf_reset(&msg);
+		stack_reflog_msg(&msg, "fold(reparent)", c);
+		if (ref_transaction_update(tx, cref.buf, &branch_tip,
+					   &old_child_base, NULL, NULL,
+					   0, msg.buf, &err)) {
+			strbuf_release(&cref);
+			ret = error(_("ref-tx child reseat failed: %s"),
+				    err.buf);
+			goto out;
+		}
+		strbuf_release(&cref);
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(branch);
+	free(parent);
+	strbuf_release(&parent_heads);
+	strbuf_release(&branch_heads);
+	strbuf_release(&branch_stack);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	string_list_clear(&children, 0);
+	return ret;
+}
 STACK_STUB(stack_split, "split")
 STACK_STUB(stack_absorb, "absorb")
 STACK_STUB(stack_move, "move")

@@ -269,7 +269,7 @@ test_expect_success 'fold (non-ancestor case) replays B onto the advanced parent
 test_expect_success 'fold reparents grandchildren and reseats their refs/stack' '
 	test_when_finished "rm -rf w" &&
 	# Three-branch stack: A -> B -> C. Folding B should leave C
-	# parented at A with refs/stack/C at A's tip.
+	# parented at A with refs/stack/C at the new A tip.
 	git init w &&
 	(
 		cd w &&
