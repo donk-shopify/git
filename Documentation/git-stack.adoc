@@ -446,6 +446,15 @@ SEE ALSO
 linkgit:git-rebase[1], linkgit:git-config[1]
 
 
+PERFORMANCE
+-----------
+
+Baseline performance numbers for the restack driver are tracked by
+`t/perf/p7910-stack.sh`. The harness runs `git stack restack`
+against linear stacks of 3, 10, 25, and 100 branches, and against
+diamond stacks of 3, 10, and 25 leaves. Use `make test-perf` from
+the test directory to reproduce.
+
 GIT
 ---
 Part of the linkgit:git[1] suite
