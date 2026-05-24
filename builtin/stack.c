@@ -1995,7 +1995,248 @@ out:
 }
 STACK_STUB(stack_split, "split")
 STACK_STUB(stack_absorb, "absorb")
-STACK_STUB(stack_move, "move")
+/* ------------------------------------------------------------------ */
+/* C34: move (default carries descendants)                             */
+/* ------------------------------------------------------------------ */
+
+static int stack_move(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	const char *to = NULL;
+	struct option opts[] = {
+		OPT_STRING(0, "to", &to, N_("branch"),
+			   N_("new stack parent for the moved branch")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack move --to <branch>"),
+		NULL,
+	};
+	char *branch = NULL;
+	struct strbuf branch_heads = STRBUF_INIT;
+	struct strbuf branch_stack = STRBUF_INIT;
+	struct strbuf to_stack = STRBUF_INIT;
+	struct strbuf to_heads = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct object_id branch_base, branch_tip, to_tip, to_stack_oid;
+	struct commit *to_commit = NULL;
+	struct find_leaf_ctx leaf_ctx;
+	const char *leaf_name = NULL;
+	struct strbuf head_name = STRBUF_INIT;
+	struct stack_sequencer_run run = { 0 };
+	struct object_id new_branch_tip;
+	struct ref_transaction *tx = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+	if (!to) {
+		ret = error(_("--to <branch> is required"));
+		goto out;
+	}
+
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+	if (stack_assert_not_frozen(repo, to)) {
+		ret = 1;
+		goto out;
+	}
+
+	/*
+	 * Validate `to` is a tracked stack branch (has refs/stack/<to>).
+	 * The trunk is not a tracked branch, so moving onto the trunk is
+	 * refused by this check; users should fold instead.
+	 */
+	strbuf_addf(&to_stack, "%s%s", STACK_REF_PREFIX, to);
+	if (refs_read_ref(get_main_ref_store(repo), to_stack.buf,
+			  &to_stack_oid)) {
+		ret = error(_("'%s' is not a tracked stack branch"), to);
+		goto out;
+	}
+	strbuf_addf(&to_heads, "refs/heads/%s", to);
+	if (refs_read_ref(get_main_ref_store(repo), to_heads.buf, &to_tip)) {
+		ret = error(_("could not read '%s'"), to_heads.buf);
+		goto out;
+	}
+	to_commit = lookup_commit_reference(repo, &to_tip);
+	if (!to_commit) {
+		ret = error(_("could not look up '%s'"), to);
+		goto out;
+	}
+
+	/* Cycle: refuse if `to` is a descendant of `branch`. */
+	if (stack_detect_cycle(repo, branch, to)) {
+		ret = error(_("'%s' is a descendant of '%s'; the move would "
+			      "create a cycle"), to, branch);
+		goto out;
+	}
+	if (!strcmp(branch, to)) {
+		ret = error(_("cannot move '%s' onto itself"), branch);
+		goto out;
+	}
+
+	strbuf_addf(&branch_heads, "refs/heads/%s", branch);
+	strbuf_addf(&branch_stack, "%s%s", STACK_REF_PREFIX, branch);
+	if (refs_read_ref(get_main_ref_store(repo), branch_heads.buf,
+			  &branch_tip) ||
+	    refs_read_ref(get_main_ref_store(repo), branch_stack.buf,
+			  &branch_base)) {
+		ret = error(_("could not read '%s' tracking refs"), branch);
+		goto out;
+	}
+
+	/* Find the leaf of the subtree rooted at `branch`. */
+	leaf_ctx.repo = repo;
+	leaf_ctx.root = branch;
+	leaf_ctx.leaf = NULL;
+	leaf_ctx.ambiguous = 0;
+	find_leaf_walk(repo, branch, &leaf_ctx);
+	if (leaf_ctx.ambiguous) {
+		free(leaf_ctx.leaf);
+		ret = error(_("'%s' has a diamond subtree; move each leaf "
+			      "chain separately"), branch);
+		goto out;
+	}
+	leaf_name = leaf_ctx.leaf ? leaf_ctx.leaf : branch;
+
+	{
+		struct object_id leaf_tip;
+		if (resolve_branch_tip(repo, leaf_name, &leaf_tip)) {
+			ret = error(_("could not resolve leaf '%s'"),
+				    leaf_name);
+			free(leaf_ctx.leaf);
+			goto out;
+		}
+		strbuf_addf(&head_name, "refs/heads/%s", leaf_name);
+
+		/*
+		 * Detach HEAD before the sequencer runs.
+		 *
+		 * sequencer.c::add_decorations_to_list deliberately excludes
+		 * decoration->name == HEAD's symref from the update-refs list
+		 * ("the default rebase behavior" is expected to update that
+		 * ref via the head-name finalization). We disabled the
+		 * finalization in C31 by passing head_name=NULL, so leaving
+		 * HEAD on the moved branch would leak: refs/heads/<branch>
+		 * would not be updated by anyone. Detaching HEAD removes the
+		 * exclusion and lets do_update_refs advance every decoration
+		 * in range -- including refs/heads/<branch>.
+		 */
+		{
+			struct reset_head_opts dh = { 0 };
+			struct object_id curhead;
+			if (repo_get_oid(repo, "HEAD", &curhead)) {
+				ret = error(_("could not read HEAD"));
+				free(leaf_ctx.leaf);
+				goto out;
+			}
+			dh.oid = &curhead;
+			dh.flags = RESET_HEAD_DETACH;
+			dh.default_reflog_action = "stack";
+			if (reset_head(repo, &dh)) {
+				ret = error(_("could not detach HEAD"));
+				free(leaf_ctx.leaf);
+				goto out;
+			}
+		}
+
+		run.onto = to_commit;
+		run.onto_name = to;
+		run.base = branch_base;
+		run.leaf = leaf_tip;
+		run.head_name = head_name.buf;
+		run.update_refs = 1;
+		run.op_name = "move";
+		if (stack_run_sequencer(repo, &run)) {
+			ret = error(_("failed to replay '%s' chain onto '%s'"),
+				    branch, to);
+			free(leaf_ctx.leaf);
+			goto out;
+		}
+	}
+	free(leaf_ctx.leaf);
+
+	/* Re-read the branch tip after the sequencer rewrote it. */
+	if (refs_read_ref(get_main_ref_store(repo), branch_heads.buf,
+			  &new_branch_tip)) {
+		ret = error(_("could not re-read '%s' after replay"),
+			    branch_heads.buf);
+		goto out;
+	}
+
+	/*
+	 * Update branch.<branch>.stackparent FIRST per the atomic-write
+	 * rule, then advance refs/stack/<branch> to `to`'s tip via the
+	 * ref-tx. The descendants' stackparents are unchanged (move
+	 * default carries them), and their refs/stack/<c> values were
+	 * advanced by the sequencer's do_update_refs + the
+	 * stack_restack_children-style reflog-only tagging that runs as
+	 * part of the sequencer when update_refs is set... actually no:
+	 * stack_run_sequencer alone does not emit the descendant reflog
+	 * tags. The intent is that the post-success path of the helper
+	 * does that. For move, we instead rely on the do_update_refs
+	 * carrying refs/stack/<c> via the rebase.updateRefsInclude config
+	 * established by `git stack init`. The reflog tag for those
+	 * descendants will read "rewritten during rebase"; a future commit
+	 * may post-tag them like stack_restack_children does.
+	 */
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		char *key = xstrfmt("branch.%s.stackparent", branch);
+		if (repo_config_set_in_file_gently(repo, cfg_file, key,
+						   NULL, to) < 0) {
+			free(key);
+			free(cfg_file);
+			ret = error(_("failed to set %s"), key);
+			goto out;
+		}
+		free(key);
+		free(cfg_file);
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref transaction: %s"),
+			    err.buf);
+		goto out;
+	}
+	stack_reflog_msg(&msg, "move", branch);
+	if (ref_transaction_update(tx, branch_stack.buf, &to_tip,
+				   &branch_base, NULL, NULL, 0,
+				   msg.buf, &err)) {
+		ret = error(_("ref-tx stack reseat failed: %s"), err.buf);
+		goto out;
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+	/* Restore HEAD to the moved branch. */
+	if (stack_switch_worktree(repo, branch))
+		ret = error(_("failed to restore HEAD to '%s'"), branch);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(branch);
+	strbuf_release(&branch_heads);
+	strbuf_release(&branch_stack);
+	strbuf_release(&to_stack);
+	strbuf_release(&to_heads);
+	strbuf_release(&head_name);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
 STACK_STUB(stack_reorder, "reorder")
 /* ------------------------------------------------------------------ */
 /* C31: restack                                                        */

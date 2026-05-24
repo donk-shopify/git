@@ -202,9 +202,34 @@ frozen branch or frozen parent.
 	Route staged hunks to the nearest stack ancestor that last
 	touched them.
 
-'move'::
-	Move the current branch (and, by default, its descendants) onto a
-	new parent.
+'move' --to <branch>::
+	Replay the current branch and its descendants onto `<branch>`,
+	then reparent the current branch onto it.
++
+The new parent must be a tracked stack branch (it has a recorded
+`refs/stack/<branch>`); the trunk does not qualify. Refuses if
+`<branch>` is a descendant of the current branch (cycle), if either
+branch is frozen, or if the current branch has a diamond subtree
+(move each leaf chain separately).
++
+Mechanics: the range `refs/stack/<B>..<leaf-tip>` is replayed onto
+`<branch>`'s tip via the sequencer with `update_refs=1`. Before the
+sequencer runs HEAD is detached so the sequencer's
+`add_decorations_to_list` does not exclude `refs/heads/<B>` from the
+update-refs list (HEAD-equals-branch is a deliberate exclusion in
+upstream sequencer.c, intended to defer to its head-name finalization
+which `git stack` does not use). After replay the moved branch's
+`branch.<B>.stackparent` is rewritten to `<branch>` (config first per
+the atomic-write rule) and `refs/stack/<B>` is reseated at
+`<branch>`'s tip in a single ref transaction. HEAD is then restored
+to the moved branch.
++
+Descendants of the moved branch travel with it: their commits are
+rebased by the sequencer, their `refs/heads/<c>` advance via
+`do_update_refs`, and their `refs/stack/<c>` advance via the
+`rebase.updateRefsInclude` config (set by `git stack init`). Their
+`branch.<c>.stackparent` values are unchanged because the parent
+chain inside the subtree stays the same.
 
 'reorder'::
 	Rewrite the order of branches in the current stack.
