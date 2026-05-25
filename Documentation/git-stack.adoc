@@ -370,11 +370,16 @@ driver, which lands in C23 of the implementation plan; until then,
 	order. Inherits the leafy-children restriction from
 	`delete` until C23 lands the restack driver.
 
-'continue'::
-	Resume a paused stack operation after conflicts.
-
-'abort'::
-	Cancel a paused stack operation.
+'absorb'::
+	Take the user's staged changes and route each modified file
+	to the most recent ancestor commit in the stack that touched
+	that file, creating one `fixup!` commit per target. The
+	sequencer then runs with `autosquash=1` to collapse the
+	fixups into their targets. Per-file routing (rather than
+	per-hunk via `blame.h`) is the v1 shape; the contract is
+	forward-compatible with finer routing. Refuses on untracked
+	branches and when no changes are staged. Paths with no
+	touching ancestor in the chain absorb into the current branch.
 
 'continue'::
 	Resume a stack operation that paused on conflict. Reads the

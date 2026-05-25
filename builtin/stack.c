@@ -19,6 +19,7 @@
 #include "tree.h"
 #include "tree-walk.h"
 #include "add-patch.h"
+#include "diffcore.h"
 #include "lockfile.h"
 #include "unpack-trees.h"
 #include "object-name.h"
@@ -410,6 +411,11 @@ struct stack_sequencer_run {
 	 */
 	const char *branch_being_mutated;
 	const struct object_id *pre_branch_oid;
+	/*
+	 * C48 absorb: enable sequencer autosquash so fixup!/squash!
+	 * commits collapse into their target during the replay.
+	 */
+	int autosquash;
 };
 
 /* ------------------------------------------------------------------ */
@@ -768,7 +774,7 @@ static int stack_run_sequencer(struct repository *repo,
 		ret = complete_action(repo, &replay, flags,
 				      shortrev, run->onto_name, run->onto,
 				      &run->leaf, &commands,
-				      0 /*autosquash*/,
+				      run->autosquash,
 				      effective_update_refs,
 				      &todo_list);
 		if (saved_seq_copy) {
@@ -3050,7 +3056,491 @@ out:
 	free(branch);
 	return ret;
 }
-STACK_STUB(stack_absorb, "absorb")
+/* ------------------------------------------------------------------ */
+/* C48: absorb (per-file routing)                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * absorb takes the user's staged changes and routes each modified
+ * file to the most recent ancestor commit in stack-base..HEAD that
+ * touched that file. One `fixup!` commit is created per target;
+ * the sequencer is then run with autosquash=1 to collapse them.
+ *
+ * Per-file routing (rather than per-hunk via blame.h) is the v1
+ * shape. The contract is forward-compatible with finer routing.
+ */
+
+struct absorb_collect_paths_ctx {
+	struct string_list *paths;
+};
+
+static void absorb_collect_paths_cb(struct diff_queue_struct *q,
+				    struct diff_options *opt,
+				    void *data)
+{
+	struct absorb_collect_paths_ctx *ctx = data;
+	int i;
+	(void)opt;
+	for (i = 0; i < q->nr; i++) {
+		struct diff_filepair *p = q->queue[i];
+		string_list_append(ctx->paths, p->two->path);
+	}
+}
+
+static int absorb_collect_modified_paths(struct repository *repo,
+					 const struct object_id *head_tree,
+					 struct string_list *paths)
+{
+	struct diff_options opt;
+	struct absorb_collect_paths_ctx ctx = { .paths = paths };
+	repo_diff_setup(repo, &opt);
+	opt.output_format = DIFF_FORMAT_CALLBACK;
+	opt.format_callback = absorb_collect_paths_cb;
+	opt.format_callback_data = &ctx;
+	opt.flags.recursive = 1;
+	diff_setup_done(&opt);
+	if (do_diff_cache(head_tree, &opt))
+		return -1;
+	diffcore_std(&opt);
+	diff_flush(&opt);
+	return 0;
+}
+
+/*
+ * Find the most recent commit in (base..leaf] that touched `path`.
+ * Returns 0 on success and writes the commit's oid to *out. Returns
+ * -1 if no commit in the range touched the path.
+ *
+ * Uses rev_info's built-in pathspec pruning (the same machinery
+ * `git log -- <path>` uses) so the walker auto-filters commits that
+ * do not touch the path.
+ */
+static int absorb_find_target(struct repository *repo,
+			      const struct object_id *base,
+			      const struct object_id *leaf,
+			      const char *path,
+			      struct object_id *out)
+{
+	struct rev_info revs;
+	struct setup_revision_opt s_r_opt = { 0 };
+	struct commit *c;
+	const char *argv[6];
+	int found = -1;
+	char *range = xstrfmt("%s..%s", oid_to_hex(base), oid_to_hex(leaf));
+
+	repo_init_revisions(repo, &revs, NULL);
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	argv[0] = "stack-absorb";
+	argv[1] = range;
+	argv[2] = "--";
+	argv[3] = path;
+	argv[4] = NULL;
+	setup_revisions(4, argv, &revs, &s_r_opt);
+	if (prepare_revision_walk(&revs))
+		goto out;
+	while ((c = get_revision(&revs))) {
+		oidcpy(out, &c->object.oid);
+		found = 0;
+		break;
+	}
+out:
+	release_revisions(&revs);
+	free(range);
+	return found;
+}
+
+/*
+ * Read a tree into a scratch index, then for each path in `paths`
+ * overlay the entry from the live index (repo->index). Writes the
+ * resulting tree to *out.
+ */
+static int absorb_build_fixup_tree(struct repository *repo,
+				   const struct object_id *base_tree,
+				   const struct string_list *paths,
+				   struct object_id *out)
+{
+	struct index_state idx = INDEX_STATE_INIT(repo);
+	struct tree *tree;
+	int i;
+	int ret = 0;
+
+	if (read_tree_into_index(repo, base_tree, &idx)) {
+		ret = error(_("could not read base tree"));
+		goto out;
+	}
+	for (i = 0; i < paths->nr; i++) {
+		const char *p = paths->items[i].string;
+		int pos = index_name_pos(repo->index, p, strlen(p));
+		struct cache_entry *src;
+		struct cache_entry *new_ce;
+		int existing;
+		if (pos < 0) {
+			/* Path not in live index -- treat as deletion. */
+			existing = index_name_pos(&idx, p, strlen(p));
+			if (existing >= 0)
+				remove_index_entry_at(&idx, existing);
+			continue;
+		}
+		src = repo->index->cache[pos];
+		new_ce = make_cache_entry(&idx, src->ce_mode, &src->oid,
+					  p, 0, 0);
+		if (!new_ce) {
+			ret = error(_("could not build cache entry for '%s'"),
+				    p);
+			goto out;
+		}
+		new_ce->ce_flags |= CE_VALID;
+		existing = index_name_pos(&idx, p, strlen(p));
+		if (existing >= 0)
+			remove_index_entry_at(&idx, existing);
+		add_index_entry(&idx, new_ce,
+				ADD_CACHE_OK_TO_ADD |
+				ADD_CACHE_OK_TO_REPLACE);
+	}
+	tree = write_in_core_index_as_tree(repo, &idx);
+	if (!tree) {
+		ret = error(_("could not write fixup tree"));
+		goto out;
+	}
+	oidcpy(out, &tree->object.oid);
+out:
+	release_index(&idx);
+	return ret;
+}
+
+static char *absorb_subject_of(struct repository *repo,
+			       const struct object_id *oid)
+{
+	struct commit *c = lookup_commit_reference(repo, oid);
+	const char *raw;
+	const char *body;
+	char *line;
+	char *eol;
+	if (!c || repo_parse_commit(repo, c))
+		return xstrdup("<unknown>");
+	raw = repo_get_commit_buffer(repo, c, NULL);
+	if (!raw)
+		return xstrdup("<unknown>");
+	body = strstr(raw, "\n\n");
+	if (!body) {
+		repo_unuse_commit_buffer(repo, c, raw);
+		return xstrdup("<unknown>");
+	}
+	body += 2;
+	eol = strchr(body, '\n');
+	if (eol)
+		line = xmemdupz(body, eol - body);
+	else
+		line = xstrdup(body);
+	repo_unuse_commit_buffer(repo, c, raw);
+	return line;
+}
+
+static int stack_absorb(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack absorb"), NULL };
+	char *branch = NULL;
+	struct strbuf head_ref = STRBUF_INIT;
+	struct strbuf stack_ref = STRBUF_INIT;
+	struct strbuf reflog = STRBUF_INIT;
+	struct object_id branch_tip, branch_base;
+	struct object_id orig_branch_tip;
+	struct commit *tip_commit;
+	struct commit *parent_commit;
+	const char *parent_branch_name = NULL;
+	struct string_list modified_paths = STRING_LIST_INIT_DUP;
+	struct strmap target_to_paths = STRMAP_INIT;
+	struct string_list ordered_targets = STRING_LIST_INIT_DUP;
+	struct object_id running_head;
+	struct object_id running_tree;
+	int i;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage,
+			     PARSE_OPT_KEEP_ARGV0);
+	(void)argc;
+	branch = current_branch_name(repo);
+	if (!branch)
+		return error(_("could not determine current branch"));
+	if (stack_assert_not_frozen(repo, branch)) {
+		ret = 1;
+		goto out;
+	}
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&stack_ref, "%s%s", STACK_REF_PREFIX, branch);
+	if (refs_read_ref(get_main_ref_store(repo), stack_ref.buf,
+			  &branch_base)) {
+		ret = error(_("'%s' is not a tracked stack branch"), branch);
+		goto out;
+	}
+	/*
+	 * absorb searches the entire stack chain back to the trunk, not
+	 * just the current branch. Walk DOWN to the stack-bottom branch
+	 * and use its refs/stack/<bottom> as the routing search base.
+	 */
+	{
+		char *cur = xstrdup(branch);
+		while (1) {
+			char *p = NULL;
+			struct strbuf sref = STRBUF_INIT;
+			struct object_id soid;
+			if (stack_schema_read_parent(repo, cur, &p) || !p) {
+				free(p);
+				break;
+			}
+			strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, p);
+			if (refs_read_ref(get_main_ref_store(repo),
+					  sref.buf, &soid)) {
+				strbuf_release(&sref);
+				free(p);
+				break;
+			}
+			strbuf_release(&sref);
+			free(cur);
+			cur = p;
+		}
+		{
+			struct strbuf sref = STRBUF_INIT;
+			strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, cur);
+			if (refs_read_ref(get_main_ref_store(repo),
+					  sref.buf, &branch_base)) {
+				strbuf_release(&sref);
+				free(cur);
+				ret = error(_("could not read stack bottom"));
+				goto out;
+			}
+			strbuf_release(&sref);
+		}
+		free(cur);
+	}
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
+			  &branch_tip)) {
+		ret = error(_("could not read '%s'"), head_ref.buf);
+		goto out;
+	}
+	oidcpy(&orig_branch_tip, &branch_tip);
+
+	tip_commit = lookup_commit_reference(repo, &branch_tip);
+	if (!tip_commit || repo_parse_commit(repo, tip_commit)) {
+		ret = error(_("could not parse '%s' tip"), branch);
+		goto out;
+	}
+	if (!tip_commit->parents) {
+		ret = error(_("'%s' has no parent commit"), branch);
+		goto out;
+	}
+	parent_commit = tip_commit->parents->item;
+
+	repo_read_index(repo);
+
+	if (absorb_collect_modified_paths(repo,
+					  get_commit_tree_oid(tip_commit),
+					  &modified_paths)) {
+		ret = error(_("could not collect staged changes"));
+		goto out;
+	}
+	if (!modified_paths.nr) {
+		ret = error(_("no staged changes to absorb"));
+		goto out;
+	}
+
+	/*
+	 * For each modified path, find the most recent commit in
+	 * (branch_base, branch_tip] that touched it. Bucket paths by
+	 * target commit. Paths with no touching ancestor land in the
+	 * "current branch" bucket (keyed by branch_tip).
+	 */
+	for (i = 0; i < modified_paths.nr; i++) {
+		const char *path = modified_paths.items[i].string;
+		struct object_id target;
+		char *target_hex;
+		struct string_list *bucket;
+
+		if (absorb_find_target(repo, &branch_base, &branch_tip,
+				       path, &target))
+			oidcpy(&target, &branch_tip);
+
+		target_hex = xstrdup(oid_to_hex(&target));
+		bucket = strmap_get(&target_to_paths, target_hex);
+		if (!bucket) {
+			bucket = xmalloc(sizeof(*bucket));
+			string_list_init_dup(bucket);
+			strmap_put(&target_to_paths, target_hex, bucket);
+			string_list_append(&ordered_targets, target_hex);
+		}
+		string_list_append(bucket, path);
+		free(target_hex);
+	}
+
+	/*
+	 * Order targets chronologically (oldest first) so the fixup
+	 * stack matches the eventual autosquash slot order.
+	 */
+	{
+		struct rev_info revs;
+		struct commit *c;
+		struct string_list ordered = STRING_LIST_INIT_DUP;
+		struct object_id base_copy = branch_base;
+		struct object_id leaf_copy = branch_tip;
+		repo_init_revisions(repo, &revs, NULL);
+		revs.reverse = 1;
+		revs.topo_order = 1;
+		revs.limited = 1;
+		clear_object_flags(repo, ALL_REV_FLAGS);
+		add_pending_oid(&revs, NULL, &leaf_copy, 0);
+		add_pending_oid(&revs, NULL, &base_copy, UNINTERESTING);
+		if (prepare_revision_walk(&revs)) {
+			release_revisions(&revs);
+			ret = error(_("could not order targets"));
+			goto out;
+		}
+		while ((c = get_revision(&revs))) {
+			const char *hex = oid_to_hex(&c->object.oid);
+			if (strmap_get(&target_to_paths, hex))
+				string_list_append(&ordered, hex);
+		}
+		release_revisions(&revs);
+		string_list_clear(&ordered_targets, 0);
+		for (i = 0; i < ordered.nr; i++)
+			string_list_append(&ordered_targets,
+					   ordered.items[i].string);
+		string_list_clear(&ordered, 0);
+	}
+
+	/*
+	 * Walk targets oldest-first, building a chain of fixup commits
+	 * on top of the branch's current tip. Each fixup's tree is the
+	 * previous running tree patched with the live index versions of
+	 * that target's paths.
+	 */
+	oidcpy(&running_head, &branch_tip);
+	oidcpy(&running_tree, get_commit_tree_oid(tip_commit));
+	for (i = 0; i < ordered_targets.nr; i++) {
+		const char *target_hex = ordered_targets.items[i].string;
+		struct string_list *paths = strmap_get(&target_to_paths,
+						       target_hex);
+		struct object_id target_oid, new_tree, new_commit;
+		struct commit *running_commit;
+		struct commit_list *parents = NULL;
+		char *subj, *fixup_msg;
+		if (get_oid_hex(target_hex, &target_oid)) {
+			ret = error(_("internal: bad target oid"));
+			goto out;
+		}
+		if (absorb_build_fixup_tree(repo, &running_tree, paths,
+					    &new_tree)) {
+			ret = -1;
+			goto out;
+		}
+		running_commit = lookup_commit_reference(repo,
+							 &running_head);
+		commit_list_insert(running_commit, &parents);
+		subj = absorb_subject_of(repo, &target_oid);
+		fixup_msg = xstrfmt("fixup! %s\n", subj);
+		free(subj);
+		if (commit_tree_extended(fixup_msg, strlen(fixup_msg),
+					 &new_tree, parents, &new_commit,
+					 NULL, NULL, NULL, NULL)) {
+			free(fixup_msg);
+			ret = error(_("failed to create fixup commit"));
+			goto out;
+		}
+		free(fixup_msg);
+		oidcpy(&running_head, &new_commit);
+		oidcpy(&running_tree, &new_tree);
+	}
+
+	/*
+	 * Advance refs/heads/<branch> to the top of the fixup chain.
+	 * (The sequencer will rewrite it again when autosquash collapses
+	 * fixups into their targets.) Tag the reflog so undo can find it.
+	 */
+	stack_reflog_msg(&reflog, "absorb(pre-autosquash)", branch);
+	if (refs_update_ref(get_main_ref_store(repo), reflog.buf,
+			    head_ref.buf, &running_head, &branch_tip, 0,
+			    UPDATE_REFS_DIE_ON_ERR)) {
+		ret = 1;
+		goto out;
+	}
+
+	/*
+	 * Clear rev-walk flags before invoking the sequencer. Earlier
+	 * walks in this process (absorb_find_target, the ordering walk
+	 * above) marked A/B/C as UNINTERESTING/SEEN; without this clear
+	 * the sequencer's own walk via sequencer_make_script returns
+	 * only the fixup commit and the todo loses A/B/C entirely.
+	 */
+	clear_object_flags(repo, ALL_REV_FLAGS);
+
+	/*
+	 * Run the sequencer with autosquash=1 over the WHOLE stack
+	 * range (bottom-base..fixup-tip), not just the current branch's
+	 * commits. That gives autosquash the chance to find every fixup
+	 * target. update_refs=1 advances every refs/heads/<X> for X in
+	 * the chain when their tip commits are rewritten.
+	 */
+	{
+		struct stack_sequencer_run run = { 0 };
+		struct strbuf hname = STRBUF_INIT;
+		struct commit *onto_commit =
+			lookup_commit_reference(repo, &branch_base);
+		if (!onto_commit) {
+			ret = error(_("could not look up stack-bottom base"));
+			goto out;
+		}
+		strbuf_addf(&hname, "refs/heads/%s", branch);
+		run.onto = onto_commit;
+		run.onto_name = "HEAD";
+		run.base = branch_base;
+		run.leaf = running_head;
+		run.head_name = hname.buf;
+		run.update_refs = 1;
+		run.op_name = "absorb";
+		run.autosquash = 1;
+		run.branch_being_mutated = branch;
+		run.pre_branch_oid = &orig_branch_tip;
+		if (stack_run_sequencer(repo, &run)) {
+			strbuf_release(&hname);
+			ret = error(_("absorb sequencer run failed"));
+			goto out;
+		}
+		strbuf_release(&hname);
+	}
+	(void)parent_branch_name;
+	(void)parent_commit;
+
+	/* Restack any descendants now that this branch's tips moved. */
+	if (stack_restack_children(repo, branch)) {
+		ret = error(_("failed to restack descendants after absorb"));
+		goto out;
+	}
+
+	/* Reattach HEAD to the branch. */
+	if (stack_switch_worktree(repo, branch))
+		ret = error(_("failed to switch HEAD back to '%s'"), branch);
+
+out:
+	strbuf_release(&head_ref);
+	strbuf_release(&stack_ref);
+	strbuf_release(&reflog);
+	string_list_clear(&modified_paths, 0);
+	{
+		struct hashmap_iter iter;
+		struct strmap_entry *e;
+		strmap_for_each_entry(&target_to_paths, &iter, e) {
+			struct string_list *bucket = e->value;
+			string_list_clear(bucket, 0);
+			free(bucket);
+		}
+		strmap_clear(&target_to_paths, 0);
+	}
+	string_list_clear(&ordered_targets, 0);
+	free(branch);
+	return ret;
+}
 /* ------------------------------------------------------------------ */
 /* C34: move (default carries descendants)                             */
 /* ------------------------------------------------------------------ */
