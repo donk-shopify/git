@@ -532,6 +532,56 @@ test_expect_success 'rename rewrites branch, stack ref, and child stackParent' '
 	)
 '
 
+test_expect_success 'rename refuses a fully-qualified ref name' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create mid &&
+		test_must_fail git stack rename refs/heads/foo 2>err &&
+		test_grep "short branch name" err &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/mid &&
+		test_must_fail git rev-parse --verify refs/heads/refs/heads/foo
+	)
+'
+
+test_expect_success 'rename refuses an invalid branch name' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create mid &&
+		test_must_fail git stack rename "bad..name" 2>err &&
+		test_grep "not a valid branch name" err
+	)
+'
+
+test_expect_success 'rename onto existing branch fails without moving HEAD' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create mid &&
+		git switch main &&
+		# A pre-existing target outside the stack.
+		git branch other &&
+		git switch mid &&
+		test_must_fail git stack rename other 2>err &&
+		test_grep "already exists" err &&
+		# HEAD did not move to the pre-existing target.
+		test "$(git symbolic-ref HEAD)" = refs/heads/mid &&
+		# Original branch survives.
+		git rev-parse --verify refs/heads/mid >/dev/null &&
+		git rev-parse --verify refs/heads/other >/dev/null
+	)
+'
+
 # -------------------------------------------------------------------
 # delete (C19 tests / C20 implementation, leafy-children only)
 # -------------------------------------------------------------------

@@ -4952,6 +4952,23 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 		usage_with_options(usage, opts);
 	new_name = argv[0];
 
+	/*
+	 * Validate the new name at the boundary (M6 rename subset).
+	 * Reject fully-qualified ref names so we don't end up writing
+	 * refs/heads/refs/heads/<x> via the strbuf_addf below, and
+	 * reject anything check_refname_format objects to ("bad..name"
+	 * etc.).
+	 */
+	if (starts_with(new_name, "refs/")) {
+		ret = error(_("branch name '%s' must be a short branch name, "
+			      "not a fully-qualified ref"), new_name);
+		goto out;
+	}
+	if (check_refname_format(new_name, REFNAME_ALLOW_ONELEVEL)) {
+		ret = error(_("'%s' is not a valid branch name"), new_name);
+		goto out;
+	}
+
 	old_name = current_branch_name(repo);
 	if (!old_name)
 		return error(_("could not determine current branch"));
@@ -4974,6 +4991,30 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 	have_base = !refs_read_ref(get_main_ref_store(repo), old_stack.buf,
 				   &base_oid);
 
+	/*
+	 * Exists-checks BEFORE the HEAD repoint (M7). The previous
+	 * shape moved HEAD first, then trusted the ref-tx to fail if
+	 * the destination already existed. When that happened, HEAD
+	 * had already been silently switched to the pre-existing
+	 * destination branch — the user got an error but their
+	 * checkout target changed under them. Catch it up front.
+	 */
+	{
+		struct object_id existing_oid;
+		if (!refs_read_ref(get_main_ref_store(repo), new_heads.buf,
+				   &existing_oid)) {
+			ret = error(_("a branch named '%s' already exists"),
+				    new_name);
+			goto out;
+		}
+		if (!refs_read_ref(get_main_ref_store(repo), new_stack.buf,
+				   &existing_oid)) {
+			ret = error(_("stack ref '%s' already exists"),
+				    new_stack.buf);
+			goto out;
+		}
+	}
+
 	child_ctx.repo = repo;
 	child_ctx.old_name = old_name;
 	child_ctx.new_name = new_name;
@@ -4988,7 +5029,12 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 	 * name first so the subsequent delete of refs/heads/<old> does
 	 * not propagate to HEAD inside the rename transaction (the ref
 	 * backend rejects two updates that touch the same ref).
+	 *
+	 * Track whether we moved HEAD so we can roll it back if the
+	 * subsequent ref-tx fails. Without rollback the user would be
+	 * left on a branch whose ref no longer exists.
 	 */
+	int head_was_moved = 0;
 	{
 		int head_flags = 0;
 		const char *head_target = refs_resolve_ref_unsafe(
@@ -5003,13 +5049,14 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 					    new_name);
 				goto out;
 			}
+			head_was_moved = 1;
 		}
 	}
 
 	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
 	if (!tx) {
 		ret = error("%s", err.buf);
-		goto out;
+		goto rollback_head;
 	}
 
 	if (ref_transaction_update(tx, new_heads.buf, &head_oid,
@@ -5018,7 +5065,7 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 	    ref_transaction_delete(tx, old_heads.buf, &head_oid, NULL,
 				   REF_NO_DEREF, msg.buf, &err)) {
 		ret = error("%s", err.buf);
-		goto out;
+		goto rollback_head;
 	}
 	if (have_base) {
 		if (ref_transaction_update(tx, new_stack.buf, &base_oid,
@@ -5027,14 +5074,39 @@ static int stack_rename(int argc, const char **argv, const char *prefix,
 		    ref_transaction_delete(tx, old_stack.buf, &base_oid,
 					   NULL, 0, msg.buf, &err)) {
 			ret = error("%s", err.buf);
-			goto out;
+			goto rollback_head;
 		}
 	}
 
 	if (ref_transaction_commit(tx, &err)) {
 		ret = error("%s", err.buf);
-		goto out;
+		goto rollback_head;
 	}
+	goto skip_rollback;
+
+rollback_head:
+	/*
+	 * Setup or commit of the rename ref-tx failed after we moved
+	 * HEAD outside the tx. Restore HEAD so the user's checkout
+	 * target is unchanged. A failure to roll back is logged but
+	 * cannot itself fail the rename, since the rename already
+	 * failed.
+	 */
+	if (head_was_moved) {
+		struct strbuf rb = STRBUF_INIT;
+		stack_reflog_msg(&rb, "rename(rollback)", old_name);
+		if (refs_update_symref(get_main_ref_store(repo), "HEAD",
+				       old_heads.buf, rb.buf))
+			warning(_("could not roll HEAD back to '%s' after "
+				  "rename failure; you may need to run "
+				  "`git symbolic-ref HEAD %s` manually"),
+				old_name, old_heads.buf);
+		strbuf_release(&rb);
+	}
+	goto out;
+
+skip_rollback:
+	;
 
 	cfg_file = repo_git_path(repo, "config");
 
