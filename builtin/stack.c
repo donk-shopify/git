@@ -69,22 +69,92 @@ static void stack_reflog_msg(struct strbuf *out, const char *op,
  */
 
 /* Read branch.<branch>.stackParent into *out. Caller frees. */
+/*
+ * Callback state for stack_schema_local_cb: capture the value of
+ * branch.<x>.stackparent observed in the local config file.
+ */
+struct stack_schema_local_ctx {
+	const char *want_key; /* fully lowercased, e.g. "branch.foo.stackparent" */
+	char *value;
+};
+
+static int stack_schema_local_cb(const char *var, const char *value,
+				 const struct config_context *ctx UNUSED,
+				 void *cb)
+{
+	struct stack_schema_local_ctx *c = cb;
+	if (!strcmp(var, c->want_key)) {
+		free(c->value);
+		c->value = value ? xstrdup(value) : NULL;
+	}
+	return 0;
+}
+
+/*
+ * Read branch.<branch>.stackparent.
+ *
+ * The schema is owned by .git/config (stack_schema_write writes only
+ * there). M4: read from the same source rather than via the merged
+ * config tree, otherwise a value set at system / global / worktree
+ * scope shadows the local file and the read/write paths see different
+ * values silently.
+ *
+ * On any scope confusion (key set outside .git/config), warn loudly
+ * but still return the local value so the operation can proceed with
+ * the schema the writer would observe.
+ */
 static int stack_schema_read_parent(struct repository *repo,
 				    const char *branch, char **out)
 {
 	struct strbuf key = STRBUF_INIT;
-	char *val = NULL;
-	int ret;
+	struct stack_schema_local_ctx ctx = { 0 };
+	char *cfg_file = repo_git_path(repo, "config");
+	char *merged = NULL;
+	int had_merged;
 
 	strbuf_addf(&key, "branch.%s.stackparent", branch);
-	ret = repo_config_get_string(repo, key.buf, &val);
-	strbuf_release(&key);
-	if (ret) {
-		*out = NULL;
-		return ret;
+	ctx.want_key = key.buf;
+
+	/*
+	 * git_config_from_file: scan ONLY this file. -1 means the file
+	 * couldn't be opened (no config yet, fresh repo). Treat absence
+	 * as "no value" to match the previous merged-tree miss path.
+	 */
+	if (git_config_from_file(stack_schema_local_cb, cfg_file, &ctx) < 0) {
+		free(ctx.value);
+		ctx.value = NULL;
 	}
-	*out = val;
-	return 0;
+
+	/*
+	 * Also consult the merged tree so we can detect (and warn
+	 * about) a scope override. We pass the merged result back if
+	 * the local file has nothing, since some flows (untrack of an
+	 * inherited value) may legitimately want the merged view -- but
+	 * we surface the asymmetry as a warning so the user can fix it.
+	 */
+	had_merged = !repo_config_get_string(repo, key.buf, &merged);
+	if (had_merged && ctx.value &&
+	    strcmp(ctx.value, merged) != 0) {
+		warning(_("%s is set to '%s' in .git/config but '%s' "
+			  "at a higher config scope; using the local value. "
+			  "Remove the override with `git config --unset-all %s` "
+			  "at that scope to silence this warning."),
+			key.buf, ctx.value, merged, key.buf);
+	}
+
+	strbuf_release(&key);
+	free(cfg_file);
+	if (ctx.value) {
+		*out = ctx.value;
+		free(merged);
+		return 0;
+	}
+	if (had_merged) {
+		*out = merged;
+		return 0;
+	}
+	*out = NULL;
+	return 1;
 }
 
 /*
@@ -110,9 +180,18 @@ static int stack_schema_write(struct repository *repo,
 	int ret = 0;
 
 	strbuf_addf(&key, "branch.%s.stackparent", branch);
+	/*
+	 * Capture the prior value before we overwrite it, so we can
+	 * roll the config back if the ref-tx half fails (M3). NULL
+	 * means "no prior value" and the rollback is a delete.
+	 */
+	char *prior = NULL;
+	stack_schema_read_parent(repo, branch, &prior);
+
 	if (repo_config_set_in_file_gently(repo, cfg_file, key.buf, NULL,
 					   parent_name) < 0) {
 		ret = error(_("failed to set %s"), key.buf);
+		free(prior);
 		goto out;
 	}
 
@@ -122,14 +201,30 @@ static int stack_schema_write(struct repository *repo,
 	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
 	if (!tx) {
 		ret = error("%s", err.buf);
-		goto out;
+		goto rollback_cfg;
 	}
 	if (ref_transaction_update(tx, refname.buf, parent_tip, NULL,
 				   NULL, NULL, 0, msg.buf, &err) ||
 	    ref_transaction_commit(tx, &err)) {
 		ret = error("%s", err.buf);
-		goto out;
+		goto rollback_cfg;
 	}
+	free(prior);
+	goto out;
+
+rollback_cfg:
+	/*
+	 * Ref-tx failed after we wrote the config. Restore prior
+	 * value (or remove the key if there was no prior). Failure
+	 * to roll back is logged but cannot overwrite the original
+	 * ref-tx error code.
+	 */
+	if (repo_config_set_in_file_gently(repo, cfg_file, key.buf, NULL,
+					   prior) < 0)
+		warning(_("could not roll %s back to '%s' after ref-tx "
+			  "failure; .git/config may need manual repair"),
+			key.buf, prior ? prior : "(unset)");
+	free(prior);
 
 out:
 	if (tx)
@@ -176,10 +271,24 @@ static int stack_schema_clear(struct repository *repo,
 				   0, msg.buf, &err) ||
 	    ref_transaction_commit(tx, &err)) {
 		/*
-		 * If the ref doesn't exist that's fine: the schema is
-		 * already partially cleared.
+		 * Discriminate "ref doesn't exist" from real failures
+		 * (M3). The previous shape swallowed everything,
+		 * including lock contention and backend errors, which
+		 * left the schema half-cleared with no diagnostic.
+		 * Probe the ref before swallowing: if it's genuinely
+		 * absent the cleanup is idempotent and we ignore the
+		 * error; otherwise report it.
 		 */
-		strbuf_reset(&err);
+		struct object_id probe;
+		int ref_absent = refs_read_ref(
+			get_main_ref_store(repo), refname.buf, &probe) != 0;
+		if (ref_absent) {
+			strbuf_reset(&err);
+		} else {
+			ret = error(_("failed to clear ref '%s': %s"),
+				    refname.buf, err.buf);
+			goto out;
+		}
 	}
 
 out:

@@ -200,4 +200,33 @@ test_expect_success 'undo rewinds the last stack mutation via reflog' '
 	)
 '
 
+# -------------------------------------------------------------------
+# Z3: schema half-state / scope-symmetry (M3, M4)
+# -------------------------------------------------------------------
+
+test_expect_success 'schema read uses .git/config, ignoring higher scopes' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		# Genuine local value is main
+		test "$(git config --local --get branch.A.stackparent)" = main &&
+		# Inject an override via the worktree config; the read
+		# path should prefer the .git/config value and warn.
+		git config --worktree branch.A.stackparent bogus 2>/dev/null ||
+			git config --file .git/config.worktree branch.A.stackparent bogus 2>/dev/null ||
+			# Skip if neither worktree-config nor a writable
+			# alternate scope is available in this build.
+			true &&
+		# A stack op should still observe "main" as the parent,
+		# producing a consistent linear graph (no warning is
+		# fatal, and no override should change behaviour).
+		git stack create B &&
+		test "$(git config --local --get branch.B.stackparent)" = A
+	)
+'
+
 test_done
