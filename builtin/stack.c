@@ -3500,8 +3500,27 @@ static void absorb_collect_paths_cb(struct diff_queue_struct *q,
 	(void)opt;
 	for (i = 0; i < q->nr; i++) {
 		struct diff_filepair *p = q->queue[i];
-		string_list_append(ctx->paths, p->two->path);
+		/*
+		 * For renames the old path lives in p->one and the new
+		 * path in p->two; both must be considered when routing
+		 * staged changes to a target commit (M13). p->one->path
+		 * is non-NULL only when status is rename/copy/delete; for
+		 * pure additions p->one->mode is 0 and p->one->path may
+		 * be the empty string ("").
+		 */
+		if (p->one->path && *p->one->path &&
+		    (!p->two->path || strcmp(p->one->path, p->two->path)))
+			string_list_append(ctx->paths, p->one->path);
+		if (p->two->path && *p->two->path)
+			string_list_append(ctx->paths, p->two->path);
 	}
+	/*
+	 * Dedup: filepair iteration may emit the same path twice for a
+	 * rename (one==old, two==new) when name-conflated with another
+	 * change. string_list_remove_duplicates requires sorted input.
+	 */
+	string_list_sort(ctx->paths);
+	string_list_remove_duplicates(ctx->paths, 0);
 }
 
 static int absorb_collect_modified_paths(struct repository *repo,
@@ -3625,6 +3644,15 @@ out:
 	return ret;
 }
 
+/*
+ * Return the subject line of the commit at *oid, or NULL on failure.
+ *
+ * The previous shape returned the literal string "<unknown>" on every
+ * parse failure path; that produced "fixup! <unknown>" commits which
+ * autosquash refuses to match, leaving the synthesized fixup stranded
+ * at the tip after the sequencer run (M13). Return NULL so callers
+ * can fail loudly instead.
+ */
 static char *absorb_subject_of(struct repository *repo,
 			       const struct object_id *oid)
 {
@@ -3634,14 +3662,14 @@ static char *absorb_subject_of(struct repository *repo,
 	char *line;
 	char *eol;
 	if (!c || repo_parse_commit(repo, c))
-		return xstrdup("<unknown>");
+		return NULL;
 	raw = repo_get_commit_buffer(repo, c, NULL);
 	if (!raw)
-		return xstrdup("<unknown>");
+		return NULL;
 	body = strstr(raw, "\n\n");
 	if (!body) {
 		repo_unuse_commit_buffer(repo, c, raw);
-		return xstrdup("<unknown>");
+		return NULL;
 	}
 	body += 2;
 	eol = strchr(body, '\n');
@@ -3653,11 +3681,72 @@ static char *absorb_subject_of(struct repository *repo,
 	return line;
 }
 
+/*
+ * Walk branch.<x>.stackparent downward from `start` until we hit a
+ * branch whose parent is no longer a tracked stack branch (i.e. the
+ * trunk-rooted bottom of this stack). Writes refs/stack/<bottom> to
+ * *base. Returns 0 on success, non-zero with error() on failure.
+ *
+ * Extracted from inline blocks inside stack_absorb to keep ownership
+ * obvious (M14): exactly one xstrdup(), exactly one free() per loop
+ * step, error paths funnelled through a single cleanup point.
+ */
+static int absorb_find_stack_bottom_base(struct repository *repo,
+					 const char *start,
+					 struct object_id *base)
+{
+	char *cur = xstrdup(start);
+	int hops = 0;
+	struct strbuf sref = STRBUF_INIT;
+	int ret = 0;
+
+	while (1) {
+		char *p = NULL;
+		struct object_id soid;
+		if (stack_schema_read_parent(repo, cur, &p) || !p) {
+			free(p);
+			break;
+		}
+		strbuf_reset(&sref);
+		strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, p);
+		if (refs_read_ref(get_main_ref_store(repo),
+				  sref.buf, &soid)) {
+			free(p);
+			break;
+		}
+		free(cur);
+		cur = p;
+		if (++hops >= STACK_PARENT_CHAIN_MAX) {
+			warning(_("stack parent chain from '%s' exceeded "
+				  "%d hops; halting walk (config likely "
+				  "corrupt)"),
+				start, STACK_PARENT_CHAIN_MAX);
+			break;
+		}
+	}
+
+	strbuf_reset(&sref);
+	strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, cur);
+	if (refs_read_ref(get_main_ref_store(repo), sref.buf, base))
+		ret = error(_("could not read stack bottom for '%s'"),
+			    start);
+
+	strbuf_release(&sref);
+	free(cur);
+	return ret;
+}
+
 static int stack_absorb(int argc, const char **argv, const char *prefix,
 			struct repository *repo)
 {
-	struct option opts[] = { OPT_END() };
-	const char * const usage[] = { N_("git stack absorb"), NULL };
+	int include_new = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "include-new", &include_new,
+			 N_("absorb brand-new files into the branch tip "
+			    "(default: skip)")),
+		OPT_END()
+	};
+	const char * const usage[] = { N_("git stack absorb [--include-new]"), NULL };
 	char *branch = NULL;
 	struct strbuf head_ref = STRBUF_INIT;
 	struct strbuf stack_ref = STRBUF_INIT;
@@ -3665,8 +3754,6 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	struct object_id branch_tip, branch_base;
 	struct object_id orig_branch_tip;
 	struct commit *tip_commit;
-	struct commit *parent_commit;
-	const char *parent_branch_name = NULL;
 	struct string_list modified_paths = STRING_LIST_INIT_DUP;
 	struct strmap target_to_paths = STRMAP_INIT;
 	struct string_list ordered_targets = STRING_LIST_INIT_DUP;
@@ -3674,6 +3761,7 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	struct object_id running_tree;
 	int i;
 	int ret = 0;
+	int skipped_new = 0;
 
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
@@ -3697,55 +3785,11 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	 * absorb searches the entire stack chain back to the trunk, not
 	 * just the current branch. Walk DOWN to the stack-bottom branch
 	 * and use its refs/stack/<bottom> as the routing search base.
+	 * Extracted into absorb_find_stack_bottom_base for clarity.
 	 */
-	{
-		char *cur = xstrdup(branch);
-		int hops = 0;
-		while (1) {
-			char *p = NULL;
-			struct strbuf sref = STRBUF_INIT;
-			struct object_id soid;
-			if (stack_schema_read_parent(repo, cur, &p) || !p) {
-				free(p);
-				break;
-			}
-			strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, p);
-			if (refs_read_ref(get_main_ref_store(repo),
-					  sref.buf, &soid)) {
-				strbuf_release(&sref);
-				free(p);
-				break;
-			}
-			strbuf_release(&sref);
-			free(cur);
-			cur = p;
-			/*
-			 * Cap at STACK_PARENT_CHAIN_MAX to guarantee
-			 * termination if branch.<x>.stackParent contains
-			 * a cycle (only possible via direct config edit;
-			 * stack_track refuses to introduce one).
-			 */
-			if (++hops >= STACK_PARENT_CHAIN_MAX) {
-				warning(_("stack parent chain from '%s' exceeded "
-					  "%d hops; halting walk (config likely "
-					  "corrupt)"),
-					branch, STACK_PARENT_CHAIN_MAX);
-				break;
-			}
-		}
-		{
-			struct strbuf sref = STRBUF_INIT;
-			strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, cur);
-			if (refs_read_ref(get_main_ref_store(repo),
-					  sref.buf, &branch_base)) {
-				strbuf_release(&sref);
-				free(cur);
-				ret = error(_("could not read stack bottom"));
-				goto out;
-			}
-			strbuf_release(&sref);
-		}
-		free(cur);
+	if (absorb_find_stack_bottom_base(repo, branch, &branch_base)) {
+		ret = 1;
+		goto out;
 	}
 	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf,
 			  &branch_tip)) {
@@ -3763,9 +3807,15 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 		ret = error(_("'%s' has no parent commit"), branch);
 		goto out;
 	}
-	parent_commit = tip_commit->parents->item;
 
-	repo_read_index(repo);
+	/*
+	 * Check the index read; without this absorb may route paths
+	 * against a stale or unreadable index (M13).
+	 */
+	if (repo_read_index(repo) < 0) {
+		ret = error(_("could not read index"));
+		goto out;
+	}
 
 	if (absorb_collect_modified_paths(repo,
 					  get_commit_tree_oid(tip_commit),
@@ -3791,8 +3841,25 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 		struct string_list *bucket;
 
 		if (absorb_find_target(repo, &branch_base, &branch_tip,
-				       path, &target))
+				       path, &target)) {
+			/*
+			 * No commit in the stack touched this path -- it is
+			 * brand new in the staged changes. Folding it into
+			 * the current branch's tip is rarely what the user
+			 * wants (M13). Default: skip with a notice. Opt in
+			 * via --include-new to route to branch tip.
+			 */
+			if (!include_new) {
+				fprintf(stderr,
+					_("skipping new path '%s'; pass "
+					  "--include-new to absorb it into "
+					  "the branch tip\n"),
+					path);
+				skipped_new++;
+				continue;
+			}
 			oidcpy(&target, &branch_tip);
+		}
 
 		target_hex = xstrdup(oid_to_hex(&target));
 		bucket = strmap_get(&target_to_paths, target_hex);
@@ -3870,6 +3937,13 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 							 &running_head);
 		commit_list_insert(running_commit, &parents);
 		subj = absorb_subject_of(repo, &target_oid);
+		if (!subj) {
+			ret = error(_("could not read subject of target %s; "
+				      "refusing to write fixup! <unknown> "
+				      "that autosquash cannot match"),
+				    oid_to_hex(&target_oid));
+			goto out;
+		}
 		fixup_msg = xstrfmt("fixup! %s\n", subj);
 		free(subj);
 		if (commit_tree_extended(fixup_msg, strlen(fixup_msg),
@@ -3889,11 +3963,35 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	 * (The sequencer will rewrite it again when autosquash collapses
 	 * fixups into their targets.) Tag the reflog so undo can find it.
 	 */
+	/*
+	 * No fixups produced (everything was skipped as "new"). Nothing
+	 * to absorb; emit a friendlier diagnostic than letting the
+	 * sequencer run a no-op.
+	 */
+	if (ordered_targets.nr == 0) {
+		ret = error(_("no staged paths route to any commit in the "
+			      "stack%s"),
+			    skipped_new
+			    ? _("; pass --include-new to absorb new files into "
+				"the branch tip")
+			    : "");
+		goto out;
+	}
+
 	stack_reflog_msg(&reflog, "absorb(pre-autosquash)", branch);
+	/*
+	 * Soft-error on ref-update failure rather than die() (M13). The
+	 * synthesized fixup commits live in the object DB until the next
+	 * GC; we cannot un-create them, but we can leave them dangling
+	 * without aborting the process.
+	 */
 	if (refs_update_ref(get_main_ref_store(repo), reflog.buf,
 			    head_ref.buf, &running_head, &branch_tip, 0,
-			    UPDATE_REFS_DIE_ON_ERR)) {
-		ret = 1;
+			    UPDATE_REFS_MSG_ON_ERR)) {
+		ret = error(_("could not advance '%s' to fixup chain tip; "
+			      "the synthesized fixup commits are dangling in "
+			      "the object DB and will be reaped by `git gc`"),
+			    head_ref.buf);
 		goto out;
 	}
 
@@ -3940,8 +4038,6 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 		}
 		strbuf_release(&hname);
 	}
-	(void)parent_branch_name;
-	(void)parent_commit;
 
 	/* Restack any descendants now that this branch's tips moved. */
 	if (stack_restack_children(repo, branch)) {

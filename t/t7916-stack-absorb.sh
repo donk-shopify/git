@@ -106,16 +106,33 @@ test_expect_success 'absorb routes multi-file fixes to multiple ancestors' '
 	)
 '
 
-test_expect_success 'absorb routes new-file fix to the current branch when no ancestor touched it' '
+test_expect_success 'absorb skips new files by default and emits notice' '
 	test_when_finished "rm -rf w" &&
 	setup_distinct w &&
 	(
 		cd w &&
 		echo n1 >new.t &&
 		git add new.t &&
-		git stack absorb &&
-		# new.t was not touched by any ancestor in the stack so
-		# it absorbs into the current branch (C).
+		# Per Z14 (M13): new files no longer fold into the branch
+		# tip by default. Absorb refuses with a hint pointing at
+		# --include-new.
+		test_must_fail git stack absorb 2>err &&
+		test_grep "skipping new path" err &&
+		test_grep -e "--include-new" err &&
+		# new.t is still staged in the index (absorb did not modify
+		# user state) and the staging is on the current branch tip.
+		git ls-files --stage | grep new.t
+	)
+'
+
+test_expect_success 'absorb --include-new folds new files into branch tip' '
+	test_when_finished "rm -rf w" &&
+	setup_distinct w &&
+	(
+		cd w &&
+		echo n1 >new.t &&
+		git add new.t &&
+		git stack absorb --include-new &&
 		git switch C &&
 		test -f new.t
 	)
