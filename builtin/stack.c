@@ -775,6 +775,187 @@ out_free_dir:
 }
 
 /* ------------------------------------------------------------------ */
+/* C8: outer-op plan-file (companion to the per-sequencer plan)        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Outer-op plan file lives at $GIT_DIR/stack-action/.outer (note the
+ * leading dot, which makes stack_plan_find_pending skip it). It
+ * records the state that an outer wrapper -- modify, squash, fold,
+ * move, reorder -- needs to finalise after the inner sequencer
+ * completes. Without this companion file, `git stack continue` would
+ * finish only the inner sequencer and leave HEAD detached on the
+ * leaf branch the sequencer paused on, with the outer op's
+ * post-sequencer steps (HEAD re-attach, ref-tx corrections, etc.)
+ * silently skipped (C8).
+ *
+ * Format v1:
+ *   v1
+ *   op=<outer_op_name>
+ *   branch=<branch_to_reattach>
+ *
+ * Future revisions may add op-specific keys; the reader skips lines
+ * it does not understand to keep forward-compat low-friction.
+ */
+#define STACK_OUTER_PLAN_FORMAT_V1 "v1"
+
+struct stack_outer_plan {
+	char *op;
+	char *branch;
+};
+
+static void stack_outer_plan_release(struct stack_outer_plan *p)
+{
+	if (!p)
+		return;
+	free(p->op);
+	free(p->branch);
+	memset(p, 0, sizeof(*p));
+}
+
+static char *stack_outer_plan_path(struct repository *repo)
+{
+	return repo_git_path(repo, "stack-action/.outer");
+}
+
+static int stack_outer_plan_write(struct repository *repo,
+				  const char *op, const char *branch)
+{
+	char *path = stack_outer_plan_path(repo);
+	struct strbuf buf = STRBUF_INIT;
+	int fd = -1;
+	int ret = 0;
+
+	if (safe_create_leading_directories(repo, path)) {
+		ret = error_errno(_("could not create leading directories of '%s'"),
+				  path);
+		goto out;
+	}
+	strbuf_addstr(&buf, STACK_OUTER_PLAN_FORMAT_V1 "\n");
+	strbuf_addf(&buf, "op=%s\n", op);
+	strbuf_addf(&buf, "branch=%s\n", branch);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd < 0) {
+		ret = error_errno(_("could not open '%s' for writing"),
+				  path);
+		goto out;
+	}
+	if (write_in_full(fd, buf.buf, buf.len) < 0) {
+		ret = error_errno(_("could not write to '%s'"), path);
+		goto out;
+	}
+	if (close(fd) < 0) {
+		ret = error_errno(_("could not close '%s'"), path);
+		fd = -1;
+		goto out;
+	}
+	fd = -1;
+out:
+	if (fd >= 0)
+		close(fd);
+	strbuf_release(&buf);
+	free(path);
+	return ret;
+}
+
+static int stack_outer_plan_read(struct repository *repo,
+				 struct stack_outer_plan *out)
+{
+	char *path = stack_outer_plan_path(repo);
+	struct strbuf buf = STRBUF_INIT;
+	char *p, *eol;
+	int ret = 0;
+
+	memset(out, 0, sizeof(*out));
+	if (strbuf_read_file(&buf, path, 0) < 0) {
+		/* Absence is OK: not every op writes an outer plan. */
+		if (errno == ENOENT) {
+			ret = 1;
+			goto out;
+		}
+		ret = error_errno(_("could not read %s"), path);
+		goto out;
+	}
+	p = buf.buf;
+	eol = strchr(p, '\n');
+	if (!eol || (eol - p) != (ptrdiff_t)strlen(STACK_OUTER_PLAN_FORMAT_V1) ||
+	    memcmp(p, STACK_OUTER_PLAN_FORMAT_V1,
+		   strlen(STACK_OUTER_PLAN_FORMAT_V1))) {
+		ret = error(_("outer plan file '%s' has an unexpected "
+			      "version header; remove it to start over"),
+			    path);
+		goto out;
+	}
+	p = eol + 1;
+	while (*p) {
+		eol = strchrnul(p, '\n');
+		if (starts_with(p, "op="))
+			out->op = xmemdupz(p + 3, eol - (p + 3));
+		else if (starts_with(p, "branch="))
+			out->branch = xmemdupz(p + 7, eol - (p + 7));
+		if (!*eol)
+			break;
+		p = eol + 1;
+	}
+out:
+	strbuf_release(&buf);
+	free(path);
+	return ret;
+}
+
+static int stack_outer_plan_delete(struct repository *repo)
+{
+	char *path = stack_outer_plan_path(repo);
+	int ret = 0;
+	if (unlink(path) && errno != ENOENT)
+		ret = error_errno(_("could not remove %s"), path);
+	free(path);
+	return ret;
+}
+
+/*
+ * Dispatch table for outer-op finalisers. Each entry maps an outer op
+ * name (as written by stack_outer_plan_write) to the function that
+ * runs after the inner sequencer has finished.
+ *
+ * The finaliser receives the (already-parsed) outer plan and the
+ * repo, and is expected to perform whatever idempotent state-
+ * restoration the outer wrapper would have done on the happy path.
+ * Currently every supported finaliser does exactly one thing:
+ * re-attach HEAD to the branch the outer op was logically mutating.
+ * That's the dominant outer-wrapper concern for modify / squash /
+ * fold, where the post-sequencer step is just stack_switch_worktree.
+ *
+ * move(--only) and reorder have richer post-sequencer state (ref-tx
+ * corrections from pre-sequencer snapshots). Their outer-plan
+ * finalisers are NOT registered here; the inner sequencer's pause
+ * surfaces a clearer diagnostic instead.
+ */
+typedef int (*stack_outer_finalizer)(struct repository *repo,
+				     const struct stack_outer_plan *plan);
+
+static int outer_finalizer_reattach(struct repository *repo,
+				    const struct stack_outer_plan *plan)
+{
+	if (!plan->branch)
+		return 0;
+	return stack_switch_worktree(repo, plan->branch);
+}
+
+static stack_outer_finalizer
+stack_outer_finalizer_for(const char *op)
+{
+	if (!op)
+		return NULL;
+	if (!strcmp(op, "modify") ||
+	    !strcmp(op, "modify(-c)") ||
+	    !strcmp(op, "squash") ||
+	    !strcmp(op, "fold"))
+		return outer_finalizer_reattach;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
 /* C32: custom todo-list helpers                                       */
 /* ------------------------------------------------------------------ */
 
@@ -2124,6 +2305,21 @@ static int stack_modify(int argc, const char **argv, const char *prefix,
 		free(action);
 	}
 
+	/*
+	 * Write the outer plan file (C8) so `git stack continue` can
+	 * re-attach HEAD to `branch` after the inner sequencer finishes
+	 * if stack_restack_children pauses on conflict. Without this,
+	 * continue would leave HEAD on the leaf branch the sequencer
+	 * paused on, with the post-sequencer `stack_switch_worktree`
+	 * step silently skipped.
+	 */
+	if (stack_outer_plan_write(repo,
+				   add_commit ? "modify(-c)" : "modify",
+				   branch)) {
+		ret = error(_("could not write outer plan file"));
+		goto out;
+	}
+
 	/* Replay descendants onto the rewritten tip via C23's driver. */
 	if (stack_restack_children(repo, branch)) {
 		ret = 1;
@@ -2137,6 +2333,10 @@ static int stack_modify(int argc, const char **argv, const char *prefix,
 		if (stack_switch_worktree(repo, branch))
 			ret = error(_("failed to restore HEAD to '%s'"),
 				    branch);
+		/*
+		 * Happy path: outer plan no longer needed.
+		 */
+		stack_outer_plan_delete(repo);
 	}
 
 out:
@@ -2321,11 +2521,22 @@ static int stack_squash(int argc, const char **argv, const char *prefix,
 		}
 	}
 
+	/*
+	 * Write the outer plan so `git stack continue` can re-attach
+	 * HEAD to `branch` if the inner sequencer pauses (C8).
+	 */
+	if (stack_outer_plan_write(repo, "squash", branch)) {
+		ret = error(_("could not write outer plan file"));
+		goto out;
+	}
+
 	/* Replay descendants onto the squashed tip. */
 	if (stack_restack_children(repo, branch)) {
 		ret = 1;
-	} else if (stack_switch_worktree(repo, branch)) {
-		ret = error(_("failed to restore HEAD to '%s'"), branch);
+	} else {
+		if (stack_switch_worktree(repo, branch))
+			ret = error(_("failed to restore HEAD to '%s'"), branch);
+		stack_outer_plan_delete(repo);
 	}
 
 out:
@@ -5485,20 +5696,80 @@ static int stack_continue(int argc, const char **argv, const char *prefix,
 	if (argc != 1)
 		usage_with_options(usage, opts);
 	op = stack_plan_find_pending(repo, &plan);
-	if (!op)
-		return error(_("no pending stack operation to continue"));
+	if (op) {
+		replay.action = REPLAY_INTERACTIVE_REBASE;
+		sequencer_init_config(&replay);
+		FREE_AND_NULL(replay.reflog_action);
+		replay.reflog_action = xstrfmt("stack(%s)", op);
 
-	replay.action = REPLAY_INTERACTIVE_REBASE;
-	sequencer_init_config(&replay);
-	FREE_AND_NULL(replay.reflog_action);
-	replay.reflog_action = xstrfmt("stack(%s)", op);
-
-	if (sequencer_continue(repo, &replay)) {
-		ret = error(_("sequencer continue failed; resolve "
-			      "conflicts and retry"));
-		goto out;
+		if (sequencer_continue(repo, &replay)) {
+			ret = error(_("sequencer continue failed; resolve "
+				      "conflicts and retry"));
+			goto out;
+		}
+		stack_plan_delete(repo, op);
 	}
-	stack_plan_delete(repo, op);
+
+	/*
+	 * After the inner sequencer (if any) finishes, run the outer
+	 * finaliser if the outer wrapper recorded one (C8). modify /
+	 * squash / fold register a re-attach finaliser via
+	 * stack_outer_plan_write; without this dispatch, continue would
+	 * leave HEAD on the leaf branch the inner sequencer paused on.
+	 *
+	 * outer_rc semantics:
+	 *   0  -> outer plan present and parsed
+	 *   1  -> outer plan absent (the common case for ops that
+	 *         never call into a sequencer)
+	 *   <0 -> outer plan present but unreadable / malformed
+	 *
+	 * If neither an inner plan nor an outer plan was found, there
+	 * is genuinely no operation to continue -- error out cleanly.
+	 */
+	{
+		struct stack_outer_plan outer = { 0 };
+		int outer_rc = stack_outer_plan_read(repo, &outer);
+		if (outer_rc == 0) {
+			stack_outer_finalizer fn =
+				stack_outer_finalizer_for(outer.op);
+			if (fn) {
+				if (fn(repo, &outer))
+					ret = error(_("outer finalizer for "
+						      "'%s' failed; the inner "
+						      "sequencer completed but "
+						      "the outer op did not"),
+						    outer.op);
+			} else {
+				warning(_("outer plan recorded op '%s' but "
+					  "no finalizer is registered; the "
+					  "post-sequencer state may be "
+					  "incomplete. Re-run `git stack %s` "
+					  "after resolving any remaining "
+					  "issues to converge."),
+					outer.op, outer.op);
+			}
+			stack_outer_plan_delete(repo);
+			stack_outer_plan_release(&outer);
+		} else {
+			stack_outer_plan_release(&outer);
+			if (!op) {
+				/*
+				 * Neither inner plan nor outer plan: there
+				 * is nothing to continue. outer_rc<0 is a
+				 * different failure (already errored via
+				 * stack_outer_plan_read); only emit the
+				 * "nothing to continue" message when the
+				 * outer plan was simply absent (outer_rc==1).
+				 */
+				if (outer_rc > 0)
+					ret = error(_("no pending stack "
+						      "operation to continue"));
+				else
+					ret = 1;
+			}
+		}
+	}
+
 out:
 	replay_opts_release(&replay);
 	stack_plan_release(&plan);
@@ -5561,6 +5832,14 @@ static int stack_abort(int argc, const char **argv, const char *prefix,
 		goto out;
 	}
 	stack_plan_delete(repo, op);
+	/*
+	 * abort also clears the outer plan file (C8). If an outer
+	 * wrapper (modify / squash / fold) had written one before the
+	 * inner sequencer paused, removing it here prevents a future
+	 * `git stack continue` from running the finalizer against the
+	 * now-aborted operation.
+	 */
+	stack_outer_plan_delete(repo);
 
 	/*
 	 * Re-attach HEAD to the branch we just restored. Use a HARD

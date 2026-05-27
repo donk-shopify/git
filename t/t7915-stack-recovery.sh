@@ -124,6 +124,25 @@ test_expect_success 'continue finishes a paused sequencer run' '
 	)
 '
 
+test_expect_success 'continue restores HEAD to the modified branch (C8)' '
+	test_when_finished "rm -rf w" &&
+	setup_conflict w &&
+	(
+		cd w &&
+		# At this point HEAD is on A (setup_conflict left it there).
+		test "$(git symbolic-ref HEAD)" = refs/heads/A &&
+		test_must_fail git stack modify &&
+		echo resolved >a.t &&
+		git add a.t &&
+		git stack continue &&
+		# Before C8 the user was left on B (the leaf where the
+		# inner sequencer paused). After C8, continue runs the
+		# outer finalizer for modify and restores HEAD to A.
+		test "$(git symbolic-ref HEAD)" = refs/heads/A &&
+		test_path_is_missing .git/stack-action/.outer
+	)
+'
+
 # -------------------------------------------------------------------
 # abort
 # -------------------------------------------------------------------
@@ -138,7 +157,20 @@ test_expect_success 'abort restores branch tip and clears plan file' '
 		git stack abort &&
 		test "$(git rev-parse refs/heads/B)" = "$orig_B" &&
 		test_path_is_missing .git/stack-action/restack-children &&
+		test_path_is_missing .git/stack-action/.outer &&
 		test_path_is_missing .git/rebase-merge
+	)
+'
+
+test_expect_success 'continue with no inner or outer plan errors cleanly' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test_must_fail git stack continue 2>err &&
+		test_grep "no pending stack operation to continue" err
 	)
 '
 
