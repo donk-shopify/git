@@ -35,6 +35,7 @@
 #include "string-list.h"
 #include "strmap.h"
 #include "tree.h"
+#include "wt-status.h"
 
 static char const * const builtin_stack_usage[] = {
 	N_("git stack <subcommand> [<options>]"),
@@ -700,12 +701,62 @@ out:
 	return ret;
 }
 
-static const char *stack_rebase_dir(struct repository *repo)
+/*
+ * Returned string is owned by the caller; free with free().
+ *
+ * (A previous shape cached the path in a process-static, which both
+ * leaked the allocation and returned the wrong directory across
+ * successive calls with different `repo` arguments — e.g. when a
+ * single process drives `git stack` against multiple repositories.)
+ */
+static char *stack_rebase_dir(struct repository *repo)
 {
-	static char *cached;
-	if (!cached)
-		cached = repo_git_path(repo, "rebase-merge");
-	return cached;
+	return repo_git_path(repo, "rebase-merge");
+}
+
+/*
+ * Refuse to start a stack sequencer run when the worktree already
+ * has an in-progress rebase / cherry-pick / revert / merge / am /
+ * bisect operation. The previous shape unconditionally created
+ * `.git/rebase-merge/`, truncated `.git/rebase-merge/interactive`,
+ * and deleted REBASE_HEAD's reflog — silently destroying a user's
+ * in-flight rebase. This guard is the documented prerequisite for
+ * the safe-by-construction recovery story; callers should check
+ * before any state-creating step.
+ */
+static int stack_check_no_inflight(struct repository *repo)
+{
+	struct wt_status_state state = { 0 };
+	int inflight = 0;
+	const char *kind = NULL;
+
+	wt_status_get_state(repo, &state, 0);
+	if (state.merge_in_progress) {
+		inflight = 1;
+		kind = "merge";
+	} else if (state.am_in_progress) {
+		inflight = 1;
+		kind = "am";
+	} else if (state.rebase_in_progress ||
+		   state.rebase_interactive_in_progress) {
+		inflight = 1;
+		kind = "rebase";
+	} else if (state.cherry_pick_in_progress) {
+		inflight = 1;
+		kind = "cherry-pick";
+	} else if (state.revert_in_progress) {
+		inflight = 1;
+		kind = "revert";
+	} else if (state.bisect_in_progress) {
+		inflight = 1;
+		kind = "bisect";
+	}
+	wt_status_state_free_buffers(&state);
+	if (inflight)
+		return error(_("refusing to run while a %s is in progress; "
+			       "resolve or abort it before invoking git stack"),
+			     kind);
+	return 0;
 }
 
 static int stack_run_sequencer(struct repository *repo,
@@ -719,8 +770,25 @@ static int stack_run_sequencer(struct repository *repo,
 	struct string_list commands = STRING_LIST_INIT_DUP;
 	unsigned flags = TODO_LIST_ABBREVIATE_CMDS;
 	int ret = 0;
-	const char *merge_dir;
+	char *merge_dir = NULL;
 	struct strbuf path = STRBUF_INIT;
+	/*
+	 * Track whether we created `.git/rebase-merge/` in this call,
+	 * and whether we made it as far as handing the directory off
+	 * to the sequencer (complete_action). Pre-sequencer errors are
+	 * cleaned up (so a failed setup never leaves a half-built
+	 * sequencer state behind). Sequencer pauses surface as a
+	 * non-zero return from complete_action and are NOT cleaned up:
+	 * the rebase-merge dir is what `git stack continue` needs to
+	 * resume.
+	 */
+	int created_merge_dir = 0;
+	int sequencer_owns_dir = 0;
+
+	if (stack_check_no_inflight(repo)) {
+		ret = 1;
+		goto out;
+	}
 
 	replay.action = REPLAY_INTERACTIVE_REBASE;
 	replay.allow_ff = 1;
@@ -736,10 +804,12 @@ static int stack_run_sequencer(struct repository *repo,
 	shortrev = xstrdup(revisions);
 
 	merge_dir = stack_rebase_dir(repo);
-	if (!is_directory(merge_dir) &&
-	    safe_create_dir_in_gitdir(repo, merge_dir)) {
-		ret = error_errno(_("could not create %s"), merge_dir);
-		goto out;
+	if (!is_directory(merge_dir)) {
+		if (safe_create_dir_in_gitdir(repo, merge_dir)) {
+			ret = error_errno(_("could not create %s"), merge_dir);
+			goto out;
+		}
+		created_merge_dir = 1;
 	}
 	refs_delete_reflog(get_main_ref_store(repo), "REBASE_HEAD");
 	strbuf_addf(&path, "%s/interactive", merge_dir);
@@ -827,6 +897,7 @@ static int stack_run_sequencer(struct repository *repo,
 			run->manual_todo && run->manual_todo->len ?
 				0 : run->update_refs;
 		setenv("GIT_SEQUENCE_EDITOR", ":", 1);
+		sequencer_owns_dir = 1;
 		ret = complete_action(repo, &replay, flags,
 				      shortrev, run->onto_name, run->onto,
 				      &run->leaf, &commands,
@@ -845,6 +916,21 @@ out:
 	/* Plan file lives only while a sequencer run is in-flight. */
 	if (!ret && run->branch_being_mutated)
 		stack_plan_delete(repo, run->op_name);
+	/*
+	 * Only clean up the rebase-merge directory if we created it AND
+	 * the failure happened before we handed control to the sequencer.
+	 * A pause-on-conflict from complete_action also returns non-zero
+	 * but the directory must persist for `git stack continue` to
+	 * find it.
+	 */
+	if (ret && created_merge_dir && !sequencer_owns_dir &&
+	    merge_dir && is_directory(merge_dir)) {
+		struct strbuf rm = STRBUF_INIT;
+		strbuf_addstr(&rm, merge_dir);
+		remove_dir_recursively(&rm, 0);
+		strbuf_release(&rm);
+	}
+	free(merge_dir);
 	replay_opts_release(&replay);
 	todo_list_release(&todo_list);
 	strvec_clear(&script_args);

@@ -54,6 +54,39 @@ test_expect_success 'sequencer-running ops leave a stack-action plan file' '
 	)
 '
 
+test_expect_success 'sequencer refuses to clobber an in-progress rebase' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		# Start a parallel rebase that pauses (no commits to pick
+		# beyond base; use interactive so a rebase-merge dir exists).
+		git -c sequence.editor=: rebase -i HEAD~1 &&
+		# Simulate an in-progress rebase by leaving the rebase-merge
+		# dir in place. The above rebase will normally complete; to
+		# pin the in-progress state deterministically we drop the
+		# sentinel files ourselves.
+		mkdir -p .git/rebase-merge &&
+		>.git/rebase-merge/interactive &&
+		echo refs/heads/A >.git/rebase-merge/head-name &&
+		git rev-parse HEAD >.git/rebase-merge/orig-head &&
+		echo $(git rev-parse HEAD) >.git/rebase-merge/onto &&
+		echo extra >a1.t &&
+		git add a1.t &&
+		test_must_fail git stack modify 2>err &&
+		test_grep "in progress" err &&
+		# The pre-existing rebase-merge dir was not clobbered.
+		test -f .git/rebase-merge/interactive
+	)
+'
+
 test_expect_success 'plan-file write surfaces open() failure with the plan path' '
 	test_when_finished "rm -rf w" &&
 	setup_conflict w &&
