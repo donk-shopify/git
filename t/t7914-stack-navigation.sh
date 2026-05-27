@@ -40,6 +40,27 @@ test_expect_success 'freeze sets stack.frozen.<B> and unfreeze clears it' '
 	)
 '
 
+test_expect_success 'freeze refuses an untracked branch' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		test_must_fail git stack freeze nonexistent 2>err &&
+		test_grep "is not a tracked stack branch" err &&
+		test_must_fail git config --local --get stack.frozen.nonexistent
+	)
+'
+
+test_expect_success 'unfreeze refuses an untracked branch' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		test_must_fail git stack unfreeze nonexistent 2>err &&
+		test_grep "is not a tracked stack branch" err
+	)
+'
+
 test_expect_success 'modify refuses on a frozen branch' '
 	test_when_finished "rm -rf w" &&
 	setup_linear_4 w &&

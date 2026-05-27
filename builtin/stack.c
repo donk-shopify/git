@@ -5350,6 +5350,24 @@ out:
 /* C57: freeze / unfreeze                                              */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Verify <branch> is a tracked stack branch (refs/stack/<branch>
+ * exists). Returns 0 on success, non-zero with an error logged
+ * otherwise. Centralised so freeze/unfreeze share the diagnostic.
+ */
+static int stack_assert_tracked(struct repository *repo, const char *branch)
+{
+	struct strbuf sref = STRBUF_INIT;
+	struct object_id oid;
+	int ret = 0;
+
+	strbuf_addf(&sref, "%s%s", STACK_REF_PREFIX, branch);
+	if (refs_read_ref(get_main_ref_store(repo), sref.buf, &oid))
+		ret = error(_("'%s' is not a tracked stack branch"), branch);
+	strbuf_release(&sref);
+	return ret;
+}
+
 static int stack_set_frozen(struct repository *repo, const char *branch,
 			    int frozen)
 {
@@ -5385,6 +5403,10 @@ static int stack_freeze(int argc, const char **argv, const char *prefix,
 		branch = current_branch_name(repo);
 	if (!branch)
 		return error(_("could not determine branch"));
+	if (stack_assert_tracked(repo, branch)) {
+		free(branch);
+		return 1;
+	}
 	ret = stack_set_frozen(repo, branch, 1);
 	free(branch);
 	return ret;
@@ -5410,6 +5432,10 @@ static int stack_unfreeze(int argc, const char **argv, const char *prefix,
 		branch = current_branch_name(repo);
 	if (!branch)
 		return error(_("could not determine branch"));
+	if (stack_assert_tracked(repo, branch)) {
+		free(branch);
+		return 1;
+	}
 	ret = stack_set_frozen(repo, branch, 0);
 	free(branch);
 	return ret;
