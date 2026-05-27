@@ -80,7 +80,44 @@ test_expect_success 'refs/stack/<B> stays put when config is NOT set' '
 		# Without the config var the refs/stack/B ref is not in
 		# the decoration include list, so --update-refs does not
 		# carry it: its value is unchanged.
+		#
+		# This also pins the M20 behaviour contract: the
+		# add_decorations_to_list filter introduced in patch 0003
+		# restricts the update-refs candidates to refs/heads/* plus
+		# branch_decoration_is_update_ref_target prefixes. Without
+		# this filter, any non-LOCAL ref pulled into the decoration
+		# table by an unrelated %d / log.decorate path could end up
+		# as a rebase --update-refs target. The test asserts that
+		# refs/stack/B is NOT carried in the unconfigured case.
 		test "$new_stack_B" = "$old_stack_B"
+	)
+'
+
+test_expect_success 'unrelated non-LOCAL refs in decoration table are not carried' '
+	test_when_finished "rm -rf decor" &&
+	git init decor &&
+	(
+		cd decor &&
+		test_commit base &&
+		git switch -c A &&
+		test_commit a1 &&
+		git switch -c B &&
+		test_commit b1 &&
+		# Plant a tag and a refs/notes/ ref that loaders may pull
+		# into the decoration table even without rebase.updateRefsInclude.
+		git tag mytag &&
+		old_tag=$(git rev-parse refs/tags/mytag) &&
+		git switch main &&
+		test_commit m1 &&
+		git switch B &&
+		# Force decoration load via --decorate-refs to populate the
+		# global decoration table with the tag.
+		git -c log.decorate=full log --decorate-refs=refs/tags/ \
+			-1 --format=%d >/dev/null &&
+		git rebase --update-refs --onto main base B &&
+		new_tag=$(git rev-parse refs/tags/mytag) &&
+		# Tag must not have been carried by --update-refs.
+		test "$new_tag" = "$old_tag"
 	)
 '
 

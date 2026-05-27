@@ -253,16 +253,27 @@ void load_ref_decorations(struct decoration_filter *filter, int flags)
  * `rebase.updateRefsInclude` config variable; consulted by
  * `branch_decoration_is_update_ref_target`. The canonical user is
  * `git stack`, which stores per-branch base anchors under `refs/stack/`.
+ *
+ * Lifetime: process-lifetime. STRING_LIST_INIT_DUP allocates strings
+ * but the list is never freed -- the CLI process exits and the OS
+ * reclaims. If this is ever reused inside a long-lived test harness
+ * or a server, wrap with string_list_clear() in a teardown.
  */
 static struct string_list update_refs_include_prefixes = STRING_LIST_INIT_DUP;
-static int update_refs_include_loaded;
 
 static int matches_update_refs_include(const char *refname)
 {
 	struct string_list_item *item;
 
-	if (!update_refs_include_loaded)
-		return 0;
+	/*
+	 * The list is initialised to empty; if load_branch_decorations
+	 * was never called, or was called without rebase.updateRefsInclude
+	 * set, .nr is 0 and the for_each loop does nothing. No separate
+	 * "loaded" sentinel is needed (M21 -- the previous shape carried
+	 * a redundant update_refs_include_loaded flag that duplicated
+	 * the gating already performed by decoration_loaded inside
+	 * load_branch_decorations).
+	 */
 	for_each_string_list_item(item, &update_refs_include_prefixes)
 		if (starts_with(refname, item->string))
 			return 1;
@@ -308,7 +319,6 @@ void load_branch_decorations(void)
 				string_list_append(&update_refs_include_prefixes, p);
 			}
 		}
-		update_refs_include_loaded = 1;
 
 		load_ref_decorations(&decoration_filter, 0);
 
