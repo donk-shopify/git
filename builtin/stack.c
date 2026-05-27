@@ -4628,6 +4628,25 @@ static int stack_delete(int argc, const char **argv, const char *prefix,
 		ret = error(_("branch '%s' is not tracked"), target);
 		goto out;
 	}
+
+	/*
+	 * HEAD-protection: refuse to delete the branch HEAD currently
+	 * symref-targets. The ref-tx below would leave HEAD dangling
+	 * (pointing at a deleted refs/heads/<target>); the user should
+	 * either `git stack pop` first or switch off the branch.
+	 */
+	{
+		char *cur = current_branch_name(repo);
+		if (cur && !strcmp(cur, target)) {
+			free(cur);
+			ret = error(_("refusing to delete the current branch "
+				      "'%s'; switch off it first (e.g. "
+				      "`git stack pop`)"),
+				    target);
+			goto out;
+		}
+		free(cur);
+	}
 	if (resolve_branch_tip(repo, parent_name, &parent_tip)) {
 		ret = error(_("recorded parent '%s' does not exist"),
 			    parent_name);
@@ -4666,9 +4685,17 @@ static int stack_delete(int argc, const char **argv, const char *prefix,
 		ret = error("%s", err.buf);
 		goto out;
 	}
+	/*
+	 * REF_NO_DEREF on every update: refs/heads/<target>,
+	 * refs/stack/<target>, and each refs/stack/<child>. The flag
+	 * is required for refs/heads/<target> (the symref-dereference
+	 * footgun) and harmless but conventional for the others;
+	 * applying it consistently avoids the "why is this one
+	 * different?" cognitive load on readers and future edits.
+	 */
 	if (ref_transaction_delete(tx, heads_ref.buf, NULL, NULL, REF_NO_DEREF,
 				   msg.buf, &err) ||
-	    ref_transaction_delete(tx, stack_ref.buf, NULL, NULL, 0,
+	    ref_transaction_delete(tx, stack_ref.buf, NULL, NULL, REF_NO_DEREF,
 				   msg.buf, &err)) {
 		ret = error("%s", err.buf);
 		goto out;
@@ -4678,7 +4705,8 @@ static int stack_delete(int argc, const char **argv, const char *prefix,
 		strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX,
 			    children.items[i].string);
 		if (ref_transaction_update(tx, cref.buf, &parent_tip, NULL,
-					   NULL, NULL, 0, msg.buf, &err)) {
+					   NULL, NULL, REF_NO_DEREF,
+					   msg.buf, &err)) {
 			strbuf_release(&cref);
 			ret = error("%s", err.buf);
 			goto out;

@@ -522,6 +522,23 @@ test_expect_success 'delete a leaf branch removes both refs and config' '
 	)
 '
 
+test_expect_success 'delete refuses to remove the current branch' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create leaf &&
+		# Stay on leaf; delete should refuse rather than leave
+		# HEAD dangling at a deleted ref.
+		test_must_fail git stack delete leaf 2>err &&
+		test_grep "current branch" err &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/leaf &&
+		test -n "$(git rev-parse --verify refs/heads/leaf)"
+	)
+'
+
 test_expect_success 'delete a mid-stack branch with leafy children repoints them' '
 	test_when_finished "rm -rf w" &&
 	git init w &&
