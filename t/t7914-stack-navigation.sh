@@ -212,4 +212,42 @@ test_expect_success 'bottom walks to the trunk-rooted ancestor' '
 	)
 '
 
+test_expect_success 'up rejects non-numeric hop counts' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		git switch A &&
+		test_must_fail git stack up xyz 2>err &&
+		test_grep "not a positive integer" err &&
+		test_must_fail git stack up 5abc 2>err &&
+		test_grep "not a positive integer" err &&
+		test_must_fail git stack up 0 2>err &&
+		test_grep "not a positive integer" err
+	)
+'
+
+test_expect_success 'down rejects non-numeric hop counts' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		git switch C &&
+		test_must_fail git stack down xyz 2>err &&
+		test_grep "not a positive integer" err
+	)
+'
+
+test_expect_success 'continue/abort/undo/absorb reject unexpected positionals' '
+	test_when_finished "rm -rf w" &&
+	setup_linear_4 w &&
+	(
+		cd w &&
+		test_must_fail git stack continue extra &&
+		test_must_fail git stack abort extra &&
+		test_must_fail git stack undo extra &&
+		test_must_fail git stack absorb extra
+	)
+'
+
 test_done

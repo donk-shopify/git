@@ -5193,7 +5193,8 @@ static int stack_continue(int argc, const char **argv, const char *prefix,
 	int ret = 0;
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
-	(void)argc;
+	if (argc != 1)
+		usage_with_options(usage, opts);
 	op = stack_plan_find_pending(repo, &plan);
 	if (!op)
 		return error(_("no pending stack operation to continue"));
@@ -5233,7 +5234,8 @@ static int stack_abort(int argc, const char **argv, const char *prefix,
 	int ret = 0;
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
-	(void)argc;
+	if (argc != 1)
+		usage_with_options(usage, opts);
 	op = stack_plan_find_pending(repo, &plan);
 	if (!op)
 		return error(_("no pending stack operation to abort"));
@@ -5345,7 +5347,8 @@ static int stack_undo(int argc, const char **argv, const char *prefix,
 	int ret = 0;
 	argc = parse_options(argc, argv, prefix, opts, usage,
 			     PARSE_OPT_KEEP_ARGV0);
-	(void)argc;
+	if (argc != 1)
+		usage_with_options(usage, opts);
 	branch = current_branch_name(repo);
 	if (!branch)
 		return error(_("could not determine current branch"));
@@ -5597,11 +5600,25 @@ static int stack_up(int argc, const char **argv, const char *prefix,
 			     PARSE_OPT_KEEP_ARGV0);
 	if (argc > 2)
 		usage_with_options(usage, opts);
-	if (argc == 2)
-		hops = atoi(argv[1]);
-	if (hops < 1) {
-		ret = error(_("hop count must be >= 1"));
-		goto out;
+	if (argc == 2) {
+		char *end;
+		unsigned long parsed;
+		errno = 0;
+		parsed = strtoul(argv[1], &end, 10);
+		/*
+		 * Reject anything that isn't a pure positive integer.
+		 * The previous shape used atoi(), so "5abc" parsed as 5
+		 * and "xyz" parsed as 0 — either is a confusing silent
+		 * acceptance of garbage. strtoul + end-pointer check is
+		 * the canonical pattern.
+		 */
+		if (!*argv[1] || *end != '\0' || errno == ERANGE ||
+		    parsed < 1 || parsed > INT_MAX) {
+			ret = error(_("hop count '%s' is not a positive integer"),
+				    argv[1]);
+			goto out;
+		}
+		hops = (int)parsed;
 	}
 	branch = current_branch_name(repo);
 	if (!branch)
@@ -5662,11 +5679,18 @@ static int stack_down(int argc, const char **argv, const char *prefix,
 			     PARSE_OPT_KEEP_ARGV0);
 	if (argc > 2)
 		usage_with_options(usage, opts);
-	if (argc == 2)
-		hops = atoi(argv[1]);
-	if (hops < 1) {
-		ret = error(_("hop count must be >= 1"));
-		goto out;
+	if (argc == 2) {
+		char *end;
+		unsigned long parsed;
+		errno = 0;
+		parsed = strtoul(argv[1], &end, 10);
+		if (!*argv[1] || *end != '\0' || errno == ERANGE ||
+		    parsed < 1 || parsed > INT_MAX) {
+			ret = error(_("hop count '%s' is not a positive integer"),
+				    argv[1]);
+			goto out;
+		}
+		hops = (int)parsed;
 	}
 	branch = current_branch_name(repo);
 	if (!branch)
