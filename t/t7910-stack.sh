@@ -402,7 +402,37 @@ test_expect_success 'create with staged changes commits in-place' '
 		git stack create feat &&
 		test "$(git symbolic-ref HEAD)" = refs/heads/feat &&
 		test "$(git rev-parse HEAD)" != "$old" &&
-		test "$(git rev-parse HEAD^)" = "$old"
+		test "$(git rev-parse HEAD^)" = "$old" &&
+		# Synthesized commit has a proper subject (not just the
+		# branch name) and the in-place amend writes a distinct
+		# stack(create(in-place)) reflog tag.
+		git log -1 --format=%s | grep -q "^stack: create feat" &&
+		git reflog refs/heads/feat | head -1 | grep -q "stack(create(in-place))"
+	)
+'
+
+test_expect_success 'create refuses a fully-qualified ref name' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test_must_fail git stack create refs/heads/feat 2>err &&
+		test_grep "short branch name" err &&
+		test_must_fail git rev-parse --verify refs/heads/refs/heads/feat
+	)
+'
+
+test_expect_success 'create refuses an invalid branch name' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		test_must_fail git stack create "bad..name" 2>err &&
+		test_grep "not a valid branch name" err
 	)
 '
 

@@ -1734,6 +1734,23 @@ static int stack_create(int argc, const char **argv, const char *prefix,
 		usage_with_options(usage, opts);
 	name = argv[0];
 
+	/*
+	 * Reject fully-qualified ref names (e.g. "refs/heads/foo") and
+	 * any other shape that check_refname_format objects to. Without
+	 * this guard, `git stack create refs/heads/foo` would happily
+	 * try to create refs/heads/refs/heads/foo and corrupt the
+	 * schema in places that hard-string-compare on the short name.
+	 */
+	if (starts_with(name, "refs/")) {
+		ret = error(_("branch name '%s' must be a short branch name, "
+			      "not a fully-qualified ref"), name);
+		goto out;
+	}
+	if (check_refname_format(name, REFNAME_ALLOW_ONELEVEL)) {
+		ret = error(_("'%s' is not a valid branch name"), name);
+		goto out;
+	}
+
 	current = current_branch_name(repo);
 	if (!current)
 		return error(_("could not determine current branch"));
@@ -1798,20 +1815,61 @@ static int stack_create(int argc, const char **argv, const char *prefix,
 		}
 		commit_list_insert(parent_commit, &parents);
 
-		if (commit_tree_extended(name, strlen(name), &tree_oid,
-					 parents, &new_commit, NULL,
-					 NULL, NULL, NULL)) {
-			free_commit_list(parents);
-			ret = error(_("failed to create commit"));
-			goto out;
+		/*
+		 * Compose a meaningful commit message for the in-place
+		 * fold of staged changes. The previous shape used the
+		 * branch name verbatim as the entire message, which
+		 * surprised users and gave \`git log --oneline\` no signal
+		 * that this was a synthesized "first commit on
+		 * <branch>". Format as a real subject so the commit
+		 * shows up sensibly in log/blame/diff tooling.
+		 */
+		{
+			struct strbuf commit_msg = STRBUF_INIT;
+			int ct_ret;
+			strbuf_addf(&commit_msg,
+				    "stack: create %s (staged changes)\n\n"
+				    "Initial commit on '%s', synthesized from "
+				    "the index at create-time. The message body "
+				    "is conventional \xe2\x80\x94 amend it with `git "
+				    "commit --amend` if you want something "
+				    "different.\n",
+				    name, name);
+			ct_ret = commit_tree_extended(commit_msg.buf,
+						      commit_msg.len,
+						      &tree_oid,
+						      parents,
+						      &new_commit, NULL,
+						      NULL, NULL, NULL);
+			strbuf_release(&commit_msg);
+			if (ct_ret) {
+				free_commit_list(parents);
+				ret = error(_("failed to create commit"));
+				goto out;
+			}
 		}
 		free_commit_list(parents);
 
-		if (refs_update_ref(get_main_ref_store(repo), msg.buf,
-				    new_heads.buf, &new_commit, &head_oid,
-				    0, UPDATE_REFS_DIE_ON_ERR)) {
-			ret = 1;
-			goto out;
+		/*
+		 * Use a distinct stack(create(in-place)) reflog tag so a
+		 * future reader can tell the in-place amend apart from
+		 * the original stack(create) ref-tx.
+		 */
+		{
+			struct strbuf amend_msg = STRBUF_INIT;
+			int ur_ret;
+			stack_reflog_msg(&amend_msg, "create(in-place)", name);
+			ur_ret = refs_update_ref(get_main_ref_store(repo),
+						 amend_msg.buf,
+						 new_heads.buf,
+						 &new_commit, &head_oid,
+						 0,
+						 UPDATE_REFS_DIE_ON_ERR);
+			strbuf_release(&amend_msg);
+			if (ur_ret) {
+				ret = 1;
+				goto out;
+			}
 		}
 		if (stack_switch_worktree(repo, name)) {
 			ret = 1;
