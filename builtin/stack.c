@@ -3010,6 +3010,7 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 	int by_commit = 0;
 	int by_file = 0;
 	int by_hunk = 0;
+	int force = 0;
 	struct option opts[] = {
 		OPT_BOOL(0, "by-commit", &by_commit,
 			 N_("split at commit boundaries; arguments name "
@@ -3020,14 +3021,17 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 		OPT_BOOL(0, "by-hunk", &by_hunk,
 			 N_("interactively select hunks to keep in the "
 			    "current branch; argv = <new-branch-name>")),
+		OPT_BOOL(0, "force", &force,
+			 N_("split even if children still reference this branch")),
 		OPT_END(),
 	};
 	const char * const usage[] = {
-		N_("git stack split (--by-commit <name>... | "
+		N_("git stack split [--force] (--by-commit <name>... | "
 		   "--by-file <pathspec> <name> | --by-hunk <name>)"),
 		NULL,
 	};
 	char *branch = NULL;
+	struct child_check_ctx ctx = { .repo = repo };
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, opts, usage,
@@ -3044,6 +3048,29 @@ static int stack_split(int argc, const char **argv, const char *prefix,
 	if (stack_assert_not_frozen(repo, branch)) {
 		ret = 1;
 		goto out;
+	}
+
+	/*
+	 * All three split modes rewind <branch>'s tip and insert new
+	 * branches at the top. Any existing child C of <branch> would
+	 * keep refs/stack/C pointing at the old tip while
+	 * branch.C.stackParent still names <branch>, silently breaking
+	 * the schema invariant (anchor == named parent's tip). Refuse
+	 * unless the user explicitly opts in via --force; --force
+	 * preserves the prior (orphaning) behaviour and also closes the
+	 * freeze-gate hole on descendants (M23): with no children,
+	 * there are no descendants whose topology gets rewritten.
+	 */
+	if (!force) {
+		ctx.target = branch;
+		stack_for_each_tracked_branch(repo, child_check_cb, &ctx);
+		if (ctx.count) {
+			ret = error(_("refusing to split '%s' while %d "
+				      "children still reference it; pass "
+				      "--force to override"),
+				    branch, ctx.count);
+			goto out;
+		}
 	}
 
 	if (by_commit) {

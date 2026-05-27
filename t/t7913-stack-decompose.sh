@@ -78,6 +78,34 @@ test_expect_success 'split --by-commit refuses when a target branch already exis
 	)
 '
 
+test_expect_success 'split refuses on a non-leaf branch and leaves graph intact' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		test_commit a2 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		A_oid=$(git rev-parse refs/heads/A) &&
+		A_base=$(git rev-parse refs/stack/A) &&
+		B_parent=$(git config --local branch.B.stackParent) &&
+		B_base=$(git rev-parse refs/stack/B) &&
+		# --by-commit
+		test_must_fail git stack split --by-commit A2 2>err &&
+		test_grep "refusing to split" err &&
+		test_grep "\-\-force" err &&
+		test "$(git rev-parse refs/heads/A)" = "$A_oid" &&
+		test "$(git rev-parse refs/stack/A)" = "$A_base" &&
+		test "$(git config --local branch.B.stackParent)" = "$B_parent" &&
+		test "$(git rev-parse refs/stack/B)" = "$B_base"
+	)
+'
+
 # -------------------------------------------------------------------
 # split --by-file (C42 tests / C43 implementation)
 # -------------------------------------------------------------------
