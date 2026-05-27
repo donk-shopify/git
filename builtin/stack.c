@@ -4455,7 +4455,17 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 	struct strset named_set = STRSET_INIT;
 	struct stack_graph graph;
 	int graph_init = 0;
-	const char *root_parent = NULL;
+	/*
+	 * The external parent of the named chain. Owned by this
+	 * function: xstrdup()'d on first assignment, free()'d in the
+	 * cleanup block at out:. The previous shape stored the pointer
+	 * returned by stack_schema_read_parent and commented the leak
+	 * as "intentional; freed below" -- but there was no matching
+	 * free, and a subsequent loop iteration that reassigned
+	 * root_parent would silently drop the previous allocation
+	 * (M22).
+	 */
+	char *root_parent = NULL;
 	struct object_id root_tip;
 	struct commit *root_commit = NULL;
 	struct strbuf todo = STRBUF_INIT;
@@ -4463,7 +4473,7 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 	struct strbuf msg = STRBUF_INIT;
 	struct stack_sequencer_run run = { 0 };
 	struct ref_transaction *tx = NULL;
-	int i, total_picks = 0;
+	int i;
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, opts, usage,
@@ -4512,7 +4522,6 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 			ret = 1;
 			goto out;
 		}
-		total_picks += e->n_commits;
 	}
 
 	/*
@@ -4548,7 +4557,9 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 				free(p);
 				goto out;
 			}
-			root_parent = p; /* leak intentional; freed below */
+			if (!root_parent)
+				root_parent = xstrdup(p);
+			free(p);
 		} else {
 			free(p);
 		}
@@ -4765,6 +4776,7 @@ out:
 	if (graph_init)
 		stack_graph_clear(&graph);
 	free(entries);
+	free(root_parent);
 	strset_clear(&named_set);
 	strbuf_release(&todo);
 	strbuf_release(&err);
