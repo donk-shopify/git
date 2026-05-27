@@ -450,17 +450,20 @@ static int stack_plan_write(struct repository *repo,
 			    const char *branch,
 			    const struct object_id *pre_oid)
 {
-	char *dir = repo_git_path(repo, "stack-action");
 	char *path = stack_plan_path(repo, op);
 	struct strbuf buf = STRBUF_INIT;
+	int fd = -1;
 	int ret = 0;
 
+	/*
+	 * path is $GIT_DIR/stack-action/<op>, so its leading directory
+	 * is $GIT_DIR/stack-action; safe_create_leading_directories(path)
+	 * is sufficient and a separate mkdir(stack-action) would be
+	 * redundant.
+	 */
 	if (safe_create_leading_directories(repo, path)) {
-		ret = error_errno(_("could not create %s"), dir);
-		goto out;
-	}
-	if (mkdir(dir, 0777) && errno != EEXIST) {
-		ret = error_errno(_("could not create %s"), dir);
+		ret = error_errno(_("could not create leading directories of '%s'"),
+				  path);
 		goto out;
 	}
 	strbuf_addstr(&buf, STACK_PLAN_FORMAT_V1 "\n");
@@ -469,14 +472,27 @@ static int stack_plan_write(struct repository *repo,
 	if (pre_oid)
 		strbuf_addf(&buf, "pre_branch_oid=%s\n",
 			    oid_to_hex(pre_oid));
-	if (write_in_full(open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666),
-			  buf.buf, buf.len) < 0) {
-		ret = error_errno(_("could not write %s"), path);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd < 0) {
+		ret = error_errno(_("could not open '%s' for writing"),
+				  path);
 		goto out;
 	}
+	if (write_in_full(fd, buf.buf, buf.len) < 0) {
+		ret = error_errno(_("could not write to '%s'"), path);
+		goto out;
+	}
+	if (close(fd) < 0) {
+		ret = error_errno(_("could not close '%s'"), path);
+		/* Do not double-close on the cleanup path. */
+		fd = -1;
+		goto out;
+	}
+	fd = -1;
 out:
+	if (fd >= 0)
+		close(fd);
 	strbuf_release(&buf);
-	free(dir);
 	free(path);
 	return ret;
 }

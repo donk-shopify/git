@@ -54,6 +54,24 @@ test_expect_success 'sequencer-running ops leave a stack-action plan file' '
 	)
 '
 
+test_expect_success 'plan-file write surfaces open() failure with the plan path' '
+	test_when_finished "rm -rf w" &&
+	setup_conflict w &&
+	(
+		cd w &&
+		# Force open() on the plan file to fail: pre-create the
+		# target plan path as a directory so O_WRONLY|O_CREAT|O_TRUNC
+		# fails with EISDIR. The previous implementation fed the
+		# resulting fd=-1 into write_in_full and reported the wrong
+		# syscall, so this test pins both that open() is checked
+		# distinctly and that the diagnostic names the plan path.
+		mkdir -p .git/stack-action/restack-children &&
+		test_must_fail git stack modify 2>err &&
+		test_grep "could not open" err &&
+		test_grep "stack-action/restack-children" err
+	)
+'
+
 # -------------------------------------------------------------------
 # continue
 # -------------------------------------------------------------------
