@@ -408,4 +408,59 @@ test_expect_success 'restack is a no-op when every descendant already sits on it
 	)
 '
 
+test_expect_success 'restack on a corrupt cycle in stackParent terminates' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git stack create C &&
+		test_commit c1 &&
+		# Manufacture a cycle in the parent_of map: B.parent = C
+		# and C.parent = B. stack track would refuse this, but a
+		# corrupt config can produce it. The reflog-tagging walker
+		# in stack_restack_children walks parent_of from each
+		# branch upward looking for `child`; without a hop cap that
+		# walk loops forever on B <-> C.
+		git config branch.B.stackParent C &&
+		git config branch.C.stackParent B &&
+		git switch main &&
+		test_commit drift &&
+		# We do not assert success/failure of the restack itself —
+		# the corruption may produce either. The invariant under
+		# test is that the process EXITS (does not hang, does not
+		# stack-overflow). The harness will kill a hung test, so
+		# reaching this point is the assertion.
+		git stack restack 2>err || true
+	)
+'
+
+test_expect_success 'absorb walk-down loop is hop-capped against corrupt cycles' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		# Direct B -> A -> B cycle via corrupt config. The absorb
+		# walk-down starts at HEAD and follows stackParent until
+		# the trunk; without the hop cap it loops forever here.
+		git config branch.A.stackParent B &&
+		echo extra >a1.t &&
+		git add a1.t &&
+		# absorb may succeed or fail depending on routing; the
+		# invariant is termination.
+		git stack absorb 2>err || true
+	)
+'
+
 test_done

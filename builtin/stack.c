@@ -197,14 +197,23 @@ out:
  * `branch`. Returns 1 if a cycle would result from making
  * `candidate_parent` the parent of `branch`, 0 otherwise.
  */
+#define STACK_PARENT_CHAIN_MAX 4096
+
 static int stack_detect_cycle(struct repository *repo, const char *branch,
 			      const char *candidate_parent)
 {
 	char *cursor = xstrdup(candidate_parent);
 	int cycle = 0;
+	int i;
 
-	/* Avoid runaway in case of corrupt config: hard cap at 4096 hops. */
-	for (int i = 0; i < 4096 && cursor; i++) {
+	/*
+	 * Avoid runaway in case of corrupt config: hard cap at
+	 * STACK_PARENT_CHAIN_MAX hops. Treat hitting the cap as a cycle
+	 * (and report it distinctly via the bool semantics + caller
+	 * advice) because a healthy chain that long is not a thing
+	 * we want to walk silently either.
+	 */
+	for (i = 0; i < STACK_PARENT_CHAIN_MAX && cursor; i++) {
 		char *next = NULL;
 
 		if (!strcmp(cursor, branch)) {
@@ -215,6 +224,14 @@ static int stack_detect_cycle(struct repository *repo, const char *branch,
 			break;
 		free(cursor);
 		cursor = next;
+	}
+	if (!cycle && i == STACK_PARENT_CHAIN_MAX && cursor) {
+		/* Cap tripped without finding the cycle root — treat as
+		 * cycle-ish corruption so the caller refuses. */
+		cycle = 1;
+		warning(_("stack parent chain from '%s' exceeded %d hops; "
+			  "treating as a cycle (config likely corrupt)"),
+			candidate_parent, STACK_PARENT_CHAIN_MAX);
 	}
 	free(cursor);
 	return cycle;
@@ -228,8 +245,11 @@ struct stack_iter_ctx {
 static int stack_iter_cb(const struct reference *ref, void *cb_data)
 {
 	struct stack_iter_ctx *c = cb_data;
-	if (!starts_with(ref->name, STACK_REF_PREFIX))
-		return 0;
+	/*
+	 * refs_for_each_ref_ext already filters by .prefix, so a
+	 * redundant starts_with(ref->name, STACK_REF_PREFIX) is not
+	 * needed here. We assume the ref store honours the contract.
+	 */
 	return c->cb(ref->name + strlen(STACK_REF_PREFIX), c->data);
 }
 
@@ -298,6 +318,7 @@ static int stack_switch_worktree(struct repository *repo, const char *target)
  */
 struct stack_graph {
 	struct strmap parent_of;	/* branch -> xstrdup'd parent name */
+	struct strmap children_of;	/* parent -> malloc'd string_list of children */
 	struct string_list branches;	/* sorted list of tracked branches */
 };
 
@@ -305,13 +326,23 @@ MAYBE_UNUSED
 static void stack_graph_init(struct stack_graph *g)
 {
 	strmap_init(&g->parent_of);
+	strmap_init(&g->children_of);
 	string_list_init_dup(&g->branches);
 }
 
 MAYBE_UNUSED
 static void stack_graph_clear(struct stack_graph *g)
 {
+	struct hashmap_iter it;
+	struct strmap_entry *e;
+
 	strmap_clear(&g->parent_of, 1);
+	strmap_for_each_entry(&g->children_of, &it, e) {
+		struct string_list *kids = e->value;
+		string_list_clear(kids, 0);
+		free(kids);
+	}
+	strmap_clear(&g->children_of, 0);
 	string_list_clear(&g->branches, 0);
 }
 
@@ -326,10 +357,19 @@ static int graph_load_cb(const char *branch, void *data)
 	char *p = NULL;
 
 	string_list_insert(&c->graph->branches, branch);
-	if (!stack_schema_read_parent(c->repo, branch, &p) && p)
+	if (!stack_schema_read_parent(c->repo, branch, &p) && p) {
+		struct string_list *kids =
+			strmap_get(&c->graph->children_of, p);
+		if (!kids) {
+			kids = xmalloc(sizeof(*kids));
+			string_list_init_dup(kids);
+			strmap_put(&c->graph->children_of, p, kids);
+		}
+		string_list_insert(kids, branch);
 		strmap_put(&c->graph->parent_of, branch, p);
-	else
+	} else {
 		free(p);
+	}
 	return 0;
 }
 
@@ -827,43 +867,55 @@ struct find_leaf_ctx {
 	int ambiguous;
 };
 
-static int find_leaf_walk_cb(const char *branch, void *data);
-
-static int find_leaf_walk(struct repository *repo, const char *node,
-			  struct find_leaf_ctx *ctx)
+/*
+ * Walk a pre-built children index from `node` toward the unique leaf.
+ * `visited` guards against cycles in corrupt graphs (without this, a
+ * branch.A.stackParent that pointed back into its own subtree would
+ * recurse forever and overflow the C stack). A revisit is reported
+ * as `ambiguous` so callers refuse rather than silently looping.
+ */
+static void find_leaf_walk_indexed(struct stack_graph *g,
+				   const char *node,
+				   struct strset *visited,
+				   struct find_leaf_ctx *ctx)
 {
-	struct find_leaf_ctx local = { .repo = repo, .root = node };
-	stack_for_each_tracked_branch(repo, find_leaf_walk_cb, &local);
-	if (local.ambiguous) {
+	struct string_list *kids;
+
+	if (ctx->ambiguous)
+		return;
+	if (strset_contains(visited, node)) {
 		ctx->ambiguous = 1;
-		free(local.leaf);
-		return 0;
+		return;
 	}
-	if (!local.leaf) {
-		/* node has no children -- it's the leaf */
+	strset_add(visited, node);
+
+	kids = strmap_get(&g->children_of, node);
+	if (!kids || kids->nr == 0) {
 		if (ctx->leaf)
 			ctx->ambiguous = 1;
 		else
 			ctx->leaf = xstrdup(node);
-		return 0;
+		return;
 	}
-	find_leaf_walk(repo, local.leaf, ctx);
-	free(local.leaf);
-	return 0;
+	if (kids->nr > 1) {
+		ctx->ambiguous = 1;
+		return;
+	}
+	find_leaf_walk_indexed(g, kids->items[0].string, visited, ctx);
 }
 
-static int find_leaf_walk_cb(const char *branch, void *data)
+static int find_leaf_walk(struct repository *repo, const char *node,
+			  struct find_leaf_ctx *ctx)
 {
-	struct find_leaf_ctx *c = data;
-	char *p = NULL;
-	if (!stack_schema_read_parent(c->repo, branch, &p) && p &&
-	    !strcmp(p, c->root)) {
-		if (c->leaf)
-			c->ambiguous = 1;
-		else
-			c->leaf = xstrdup(branch);
-	}
-	free(p);
+	struct stack_graph g;
+	struct strset visited;
+
+	stack_graph_init(&g);
+	stack_graph_snapshot(repo, &g);
+	strset_init(&visited);
+	find_leaf_walk_indexed(&g, node, &visited, ctx);
+	strset_clear(&visited);
+	stack_graph_clear(&g);
 	return 0;
 }
 
@@ -1007,8 +1059,11 @@ static int stack_restack_children(struct repository *repo,
 				const char *walk = desc;
 				const char *p2;
 				int in_chain = 0;
+				int hops = 0;
 				/* Walk parents of desc; if we hit `child`,
-				 * desc is in the chain (strict descendant). */
+				 * desc is in the chain (strict descendant).
+				 * Bound the walk by STACK_PARENT_CHAIN_MAX so
+				 * a corrupt parent_of cycle cannot hang us. */
 				while ((p2 = strmap_get(&graph.parent_of,
 							walk))) {
 					if (!strcmp(p2, child)) {
@@ -1016,6 +1071,8 @@ static int stack_restack_children(struct repository *repo,
 						break;
 					}
 					walk = p2;
+					if (++hops >= STACK_PARENT_CHAIN_MAX)
+						break;
 				}
 				if (!in_chain)
 					continue;
@@ -3326,6 +3383,7 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	 */
 	{
 		char *cur = xstrdup(branch);
+		int hops = 0;
 		while (1) {
 			char *p = NULL;
 			struct strbuf sref = STRBUF_INIT;
@@ -3344,6 +3402,19 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 			strbuf_release(&sref);
 			free(cur);
 			cur = p;
+			/*
+			 * Cap at STACK_PARENT_CHAIN_MAX to guarantee
+			 * termination if branch.<x>.stackParent contains
+			 * a cycle (only possible via direct config edit;
+			 * stack_track refuses to introduce one).
+			 */
+			if (++hops >= STACK_PARENT_CHAIN_MAX) {
+				warning(_("stack parent chain from '%s' exceeded "
+					  "%d hops; halting walk (config likely "
+					  "corrupt)"),
+					branch, STACK_PARENT_CHAIN_MAX);
+				break;
+			}
 		}
 		{
 			struct strbuf sref = STRBUF_INIT;
