@@ -799,9 +799,18 @@ out_free_dir:
  */
 #define STACK_OUTER_PLAN_FORMAT_V1 "v1"
 
+/*
+ * Outer plan v1 format extensions: op-specific key/value pairs are
+ * serialised as `data.<key>=<value>\n` lines after the canonical
+ * `op=` and `branch=` headers. The reader collects them into a
+ * string_list keyed on `<key>` for the finaliser to consult. Lines
+ * the reader does not recognise are ignored (forward-compat with
+ * future schema extensions).
+ */
 struct stack_outer_plan {
 	char *op;
 	char *branch;
+	struct string_list data; /* INIT_DUP; "key=value" entries */
 };
 
 static void stack_outer_plan_release(struct stack_outer_plan *p)
@@ -810,7 +819,23 @@ static void stack_outer_plan_release(struct stack_outer_plan *p)
 		return;
 	free(p->op);
 	free(p->branch);
+	string_list_clear(&p->data, 1);
 	memset(p, 0, sizeof(*p));
+}
+
+static void stack_outer_plan_data_set(struct stack_outer_plan *p,
+				      const char *key, const char *value)
+{
+	struct string_list_item *it = string_list_append(&p->data, key);
+	it->util = xstrdup(value);
+}
+
+static const char *stack_outer_plan_data_get(const struct stack_outer_plan *p,
+					     const char *key)
+{
+	struct string_list_item *it = string_list_lookup(
+		(struct string_list *)&p->data, key);
+	return it ? (const char *)it->util : NULL;
 }
 
 static char *stack_outer_plan_path(struct repository *repo)
@@ -819,7 +844,8 @@ static char *stack_outer_plan_path(struct repository *repo)
 }
 
 static int stack_outer_plan_write(struct repository *repo,
-				  const char *op, const char *branch)
+				  const char *op, const char *branch,
+				  const struct string_list *data)
 {
 	char *path = stack_outer_plan_path(repo);
 	struct strbuf buf = STRBUF_INIT;
@@ -834,6 +860,14 @@ static int stack_outer_plan_write(struct repository *repo,
 	strbuf_addstr(&buf, STACK_OUTER_PLAN_FORMAT_V1 "\n");
 	strbuf_addf(&buf, "op=%s\n", op);
 	strbuf_addf(&buf, "branch=%s\n", branch);
+	if (data) {
+		int i;
+		for (i = 0; i < data->nr; i++) {
+			const char *k = data->items[i].string;
+			const char *v = data->items[i].util;
+			strbuf_addf(&buf, "data.%s=%s\n", k, v ? v : "");
+		}
+	}
 	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 	if (fd < 0) {
 		ret = error_errno(_("could not open '%s' for writing"),
@@ -867,6 +901,7 @@ static int stack_outer_plan_read(struct repository *repo,
 	int ret = 0;
 
 	memset(out, 0, sizeof(*out));
+	string_list_init_dup(&out->data);
 	if (strbuf_read_file(&buf, path, 0) < 0) {
 		/* Absence is OK: not every op writes an outer plan. */
 		if (errno == ENOENT) {
@@ -889,14 +924,35 @@ static int stack_outer_plan_read(struct repository *repo,
 	p = eol + 1;
 	while (*p) {
 		eol = strchrnul(p, '\n');
-		if (starts_with(p, "op="))
+		if (starts_with(p, "op=")) {
 			out->op = xmemdupz(p + 3, eol - (p + 3));
-		else if (starts_with(p, "branch="))
+		} else if (starts_with(p, "branch=")) {
 			out->branch = xmemdupz(p + 7, eol - (p + 7));
+		} else if (starts_with(p, "data.")) {
+			/*
+			 * data.<key>=<value> -- op-specific. Split at
+			 * the first '=' so values may legitimately
+			 * contain '=' (e.g. serialised lists).
+			 */
+			const char *kstart = p + 5;
+			const char *eq = memchr(kstart, '=', eol - kstart);
+			if (eq) {
+				char *key = xmemdupz(kstart, eq - kstart);
+				char *val = xmemdupz(eq + 1, eol - (eq + 1));
+				stack_outer_plan_data_set(out, key, val);
+				free(key);
+				free(val);
+			}
+		}
 		if (!*eol)
 			break;
 		p = eol + 1;
 	}
+	/*
+	 * Sort the data list so string_list_lookup (binary search)
+	 * works correctly inside stack_outer_plan_data_get.
+	 */
+	string_list_sort(&out->data);
 out:
 	strbuf_release(&buf);
 	free(path);
@@ -949,9 +1005,21 @@ stack_outer_finalizer_for(const char *op)
 		return NULL;
 	if (!strcmp(op, "modify") ||
 	    !strcmp(op, "modify(-c)") ||
-	    !strcmp(op, "squash") ||
-	    !strcmp(op, "fold"))
+	    !strcmp(op, "squash"))
 		return outer_finalizer_reattach;
+	/*
+	 * fold / move / reorder have non-idempotent post-sequencer
+	 * work that depends on state the inner sequencer rewrites
+	 * (config writes built from a collected children list,
+	 * snapshot-based ref-tx corrections, HEAD-walk reconstruction).
+	 * Implementing their finalisers properly requires either making
+	 * the sequencer's update_refs cooperate with the outer plan's
+	 * branch tip expectations, or refactoring each op to take its
+	 * full post-sequencer state from disk-serialised snapshots.
+	 * Both are larger refactors than this fix-up. Their outer plans
+	 * (if any) trigger the "no finaliser registered" diagnostic in
+	 * stack_continue, prompting the user to re-run the op.
+	 */
 	return NULL;
 }
 
@@ -2315,7 +2383,7 @@ static int stack_modify(int argc, const char **argv, const char *prefix,
 	 */
 	if (stack_outer_plan_write(repo,
 				   add_commit ? "modify(-c)" : "modify",
-				   branch)) {
+				   branch, NULL)) {
 		ret = error(_("could not write outer plan file"));
 		goto out;
 	}
@@ -2525,7 +2593,7 @@ static int stack_squash(int argc, const char **argv, const char *prefix,
 	 * Write the outer plan so `git stack continue` can re-attach
 	 * HEAD to `branch` if the inner sequencer pauses (C8).
 	 */
-	if (stack_outer_plan_write(repo, "squash", branch)) {
+	if (stack_outer_plan_write(repo, "squash", branch, NULL)) {
 		ret = error(_("could not write outer plan file"));
 		goto out;
 	}
@@ -2570,6 +2638,196 @@ static int fold_collect_children_cb(const char *branch, void *data)
 	return 0;
 }
 
+/*
+ * Post-sequencer work for stack_fold (C8). Re-derives state from the
+ * current repo so it can run both on the happy path (immediately
+ * after stack_run_sequencer succeeds) and from the outer-plan
+ * finaliser after `git stack continue` resumes a paused fold.
+ *
+ * Steps, all idempotent against the post-sequencer schema state
+ * (children's stackParent still points at `branch`; branch's stack
+ * ref still exists; HEAD may or may not point at branch):
+ *
+ *   1. Read parent name from branch.<branch>.stackparent
+ *   2. Read refs/heads/<parent>, refs/heads/<branch>, refs/stack/<branch>
+ *   3. Collect children of <branch> via the schema
+ *   4. Rewrite each child's stackParent from <branch> to <parent>;
+ *      clear branch.<branch>.stackparent
+ *   5. Move HEAD symref to refs/heads/<parent> (if it still points
+ *      at refs/heads/<branch>)
+ *   6. Ref-tx: advance parent ref to branch_tip; delete branch's
+ *      heads/stack refs (unless keep=1); reseat each child's
+ *      refs/stack/<c> at branch_tip
+ */
+static int stack_fold_finalize(struct repository *repo, const char *branch,
+			       int keep)
+{
+	char *parent = NULL;
+	struct strbuf parent_heads = STRBUF_INIT;
+	struct strbuf branch_heads = STRBUF_INIT;
+	struct strbuf branch_stack = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct object_id parent_tip, branch_tip, branch_base;
+	struct string_list children = STRING_LIST_INIT_DUP;
+	struct ref_transaction *tx = NULL;
+	int i, ret = 0;
+
+	if (stack_schema_read_parent(repo, branch, &parent) || !parent) {
+		ret = error(_("could not re-derive parent for fold finalize "
+			      "of '%s'; the schema may have been partially "
+			      "updated"), branch);
+		goto out;
+	}
+
+	strbuf_addf(&parent_heads, "refs/heads/%s", parent);
+	strbuf_addf(&branch_heads, "refs/heads/%s", branch);
+	strbuf_addf(&branch_stack, "%s%s", STACK_REF_PREFIX, branch);
+
+	if (refs_read_ref(get_main_ref_store(repo), parent_heads.buf,
+			  &parent_tip)) {
+		ret = error(_("parent '%s' is not a local branch"), parent);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), branch_heads.buf,
+			  &branch_tip)) {
+		ret = error(_("could not read '%s'"), branch_heads.buf);
+		goto out;
+	}
+	if (refs_read_ref(get_main_ref_store(repo), branch_stack.buf,
+			  &branch_base)) {
+		ret = error(_("could not read '%s'"), branch_stack.buf);
+		goto out;
+	}
+
+	{
+		struct fold_collect_ctx fc = { .repo = repo, .target = branch,
+					       .children = &children };
+		stack_for_each_tracked_branch(repo, fold_collect_children_cb,
+					      &fc);
+	}
+
+	/* Config writes. */
+	{
+		char *cfg_file = repo_git_path(repo, "config");
+		for (i = 0; i < children.nr; i++) {
+			const char *c = children.items[i].string;
+			char *key = xstrfmt("branch.%s.stackparent", c);
+			if (repo_config_set_in_file_gently(repo, cfg_file,
+							   key, NULL,
+							   parent) < 0) {
+				ret = error(_("failed to update %s"), key);
+				free(key);
+				free(cfg_file);
+				goto out;
+			}
+			free(key);
+		}
+		{
+			char *key = xstrfmt("branch.%s.stackparent", branch);
+			(void)repo_config_set_in_file_gently(repo, cfg_file,
+							     key, NULL, NULL);
+			free(key);
+		}
+		free(cfg_file);
+	}
+
+	/*
+	 * HEAD symref move. In the happy path HEAD was on refs/heads/
+	 * <branch> when we got here. In the resume path the sequencer
+	 * may have left HEAD detached. Either way, point HEAD at
+	 * refs/heads/<parent> before the ref-tx deletes the branch ref,
+	 * so HEAD does not become dangling.
+	 */
+	{
+		struct strbuf fold_msg = STRBUF_INIT;
+		int sym_ret;
+		stack_reflog_msg(&fold_msg, "fold", parent);
+		sym_ret = refs_update_symref(
+			get_main_ref_store(repo), "HEAD",
+			parent_heads.buf, fold_msg.buf);
+		strbuf_release(&fold_msg);
+		if (sym_ret) {
+			ret = error(_("could not switch HEAD to '%s'"),
+				    parent);
+			goto out;
+		}
+	}
+
+	/* Ref transaction: advance parent, delete branch refs, reseat
+	 * each child's refs/stack/. All in one shot. */
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error(_("could not begin ref transaction: %s"),
+			    err.buf);
+		goto out;
+	}
+
+	stack_reflog_msg(&msg, "fold", parent);
+	if (ref_transaction_update(tx, parent_heads.buf, &branch_tip,
+				   &parent_tip, NULL, NULL, 0,
+				   msg.buf, &err)) {
+		ret = error(_("ref-tx parent update failed: %s"), err.buf);
+		goto out;
+	}
+	if (!keep) {
+		strbuf_reset(&msg);
+		stack_reflog_msg(&msg, "fold", branch);
+		if (ref_transaction_delete(tx, branch_heads.buf, &branch_tip,
+					   NULL, 0, msg.buf, &err)) {
+			ret = error(_("ref-tx branch delete failed: %s"),
+				    err.buf);
+			goto out;
+		}
+	}
+	strbuf_reset(&msg);
+	stack_reflog_msg(&msg, "fold", branch);
+	if (ref_transaction_delete(tx, branch_stack.buf, &branch_base,
+				   NULL, 0, msg.buf, &err)) {
+		ret = error(_("ref-tx stack-ref delete failed: %s"), err.buf);
+		goto out;
+	}
+	for (i = 0; i < children.nr; i++) {
+		const char *c = children.items[i].string;
+		struct strbuf cref = STRBUF_INIT;
+		struct object_id old_child_base;
+		strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX, c);
+		if (refs_read_ref(get_main_ref_store(repo), cref.buf,
+				  &old_child_base)) {
+			strbuf_release(&cref);
+			ret = error(_("could not read '%s'"), cref.buf);
+			goto out;
+		}
+		strbuf_reset(&msg);
+		stack_reflog_msg(&msg, "fold(reparent)", c);
+		if (ref_transaction_update(tx, cref.buf, &branch_tip,
+					   &old_child_base, NULL, NULL,
+					   0, msg.buf, &err)) {
+			strbuf_release(&cref);
+			ret = error(_("ref-tx child reseat failed: %s"),
+				    err.buf);
+			goto out;
+		}
+		strbuf_release(&cref);
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error(_("ref-tx commit failed: %s"), err.buf);
+		goto out;
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(parent);
+	strbuf_release(&parent_heads);
+	strbuf_release(&branch_heads);
+	strbuf_release(&branch_stack);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	string_list_clear(&children, 0);
+	return ret;
+}
+
 static int stack_fold(int argc, const char **argv, const char *prefix,
 		      struct repository *repo)
 {
@@ -2593,8 +2851,6 @@ static int stack_fold(int argc, const char **argv, const char *prefix,
 	struct object_id parent_tip, branch_tip, branch_base;
 	struct commit *parent_commit, *branch_commit;
 	struct string_list children = STRING_LIST_INIT_DUP;
-	struct ref_transaction *tx = NULL;
-	int i;
 	int needs_replay;
 	int ret = 0;
 
@@ -2668,7 +2924,6 @@ static int stack_fold(int argc, const char **argv, const char *prefix,
 
 	if (needs_replay) {
 		struct stack_sequencer_run run = { 0 };
-		struct object_id new_branch_tip;
 
 		run.onto = parent_commit;
 		run.onto_name = parent;
@@ -2682,140 +2937,20 @@ static int stack_fold(int argc, const char **argv, const char *prefix,
 				    branch, parent);
 			goto out;
 		}
-		/* Re-read the branch tip after the sequencer rewrote it. */
-		if (refs_read_ref(get_main_ref_store(repo),
-				  branch_heads.buf, &new_branch_tip)) {
-			ret = error(_("could not re-read '%s' after replay"),
-				    branch_heads.buf);
-			goto out;
-		}
-		oidcpy(&branch_tip, &new_branch_tip);
-	}
-
-	/* Collect children of `branch` for atomic reparent. */
-	{
-		struct fold_collect_ctx fc = { .repo = repo, .target = branch,
-					      .children = &children };
-		stack_for_each_tracked_branch(repo, fold_collect_children_cb,
-					      &fc);
-	}
-
-	/* Config writes (children's stackParent, then clear branch's). */
-	{
-		char *cfg_file = repo_git_path(repo, "config");
-		for (i = 0; i < children.nr; i++) {
-			const char *c = children.items[i].string;
-			char *key = xstrfmt("branch.%s.stackparent", c);
-			if (repo_config_set_in_file_gently(repo, cfg_file,
-							   key, NULL,
-							   parent) < 0) {
-				ret = error(_("failed to update %s"), key);
-				free(key);
-				free(cfg_file);
-				goto out;
-			}
-			free(key);
-		}
-		{
-			char *key = xstrfmt("branch.%s.stackparent", branch);
-			(void)repo_config_set_in_file_gently(repo, cfg_file,
-							     key, NULL, NULL);
-			free(key);
-		}
-		free(cfg_file);
 	}
 
 	/*
-	 * Move HEAD off the branch being deleted before the ref-tx so that
-	 * deleting refs/heads/<branch> does not leave HEAD pointing at a
-	 * dangling symref. In both fold paths the worktree already matches
-	 * `branch_tip` (the strict-ancestor case rewrote nothing; the
-	 * sequencer path left the worktree at the rebased leaf, which the
-	 * sequencer guarantees equals the new branch tip). So we only
-	 * rewrite the HEAD symref -- no unpack-trees needed.
-	 *
-	 * After the ref-tx commits, refs/heads/<parent> equals branch_tip,
-	 * so HEAD -> refs/heads/<parent> resolves correctly.
+	 * Post-sequencer work via the shared stack_fold_finalize helper.
+	 * C8 outer-plan dispatch is NOT wired up for fold yet: re-running
+	 * the finaliser from `git stack continue` would need the
+	 * pre-sequencer branch_tip preserved in the outer plan (the
+	 * sequencer's update_refs advances refs/heads/<branch> mid-flight,
+	 * so a finaliser invoked after continue would see a different
+	 * branch_tip than the happy path). Deferred to a follow-up.
 	 */
-	{
-		struct strbuf fold_msg = STRBUF_INIT;
-		int sym_ret;
-		stack_reflog_msg(&fold_msg, "fold", parent);
-		sym_ret = refs_update_symref(get_main_ref_store(repo),
-					     "HEAD", parent_heads.buf,
-					     fold_msg.buf);
-		strbuf_release(&fold_msg);
-		if (sym_ret) {
-			ret = error(_("could not switch HEAD to '%s'"),
-				    parent);
-			goto out;
-		}
-	}
-
-	/* Ref transaction: advance parent, delete branch refs, reseat
-	 * each child's refs/stack/. All in one shot. */
-	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
-	if (!tx) {
-		ret = error(_("could not begin ref transaction: %s"),
-			    err.buf);
-		goto out;
-	}
-
-	stack_reflog_msg(&msg, "fold", parent);
-	if (ref_transaction_update(tx, parent_heads.buf, &branch_tip,
-				   &parent_tip, NULL, NULL, 0,
-				   msg.buf, &err)) {
-		ret = error(_("ref-tx parent update failed: %s"), err.buf);
-		goto out;
-	}
-	if (!keep) {
-		strbuf_reset(&msg);
-		stack_reflog_msg(&msg, "fold", branch);
-		if (ref_transaction_delete(tx, branch_heads.buf, &branch_tip,
-					   NULL, 0, msg.buf, &err)) {
-			ret = error(_("ref-tx branch delete failed: %s"),
-				    err.buf);
-			goto out;
-		}
-	}
-	strbuf_reset(&msg);
-	stack_reflog_msg(&msg, "fold", branch);
-	if (ref_transaction_delete(tx, branch_stack.buf, &branch_base,
-				   NULL, 0, msg.buf, &err)) {
-		ret = error(_("ref-tx stack-ref delete failed: %s"), err.buf);
-		goto out;
-	}
-	for (i = 0; i < children.nr; i++) {
-		const char *c = children.items[i].string;
-		struct strbuf cref = STRBUF_INIT;
-		struct object_id old_child_base;
-		strbuf_addf(&cref, "%s%s", STACK_REF_PREFIX, c);
-		if (refs_read_ref(get_main_ref_store(repo), cref.buf,
-				  &old_child_base)) {
-			strbuf_release(&cref);
-			ret = error(_("could not read '%s'"), cref.buf);
-			goto out;
-		}
-		strbuf_reset(&msg);
-		stack_reflog_msg(&msg, "fold(reparent)", c);
-		if (ref_transaction_update(tx, cref.buf, &branch_tip,
-					   &old_child_base, NULL, NULL,
-					   0, msg.buf, &err)) {
-			strbuf_release(&cref);
-			ret = error(_("ref-tx child reseat failed: %s"),
-				    err.buf);
-			goto out;
-		}
-		strbuf_release(&cref);
-	}
-	if (ref_transaction_commit(tx, &err)) {
-		ret = error(_("ref-tx commit failed: %s"), err.buf);
-		goto out;
-	}
+	ret = stack_fold_finalize(repo, branch, keep);
 
 out:
-	if (tx)
-		ref_transaction_free(tx);
 	free(branch);
 	free(parent);
 	strbuf_release(&parent_heads);
@@ -5697,12 +5832,34 @@ static int stack_continue(int argc, const char **argv, const char *prefix,
 		usage_with_options(usage, opts);
 	op = stack_plan_find_pending(repo, &plan);
 	if (op) {
+		const char *saved_seq;
+		char *saved_seq_copy;
+		int cont_ret;
+
 		replay.action = REPLAY_INTERACTIVE_REBASE;
 		sequencer_init_config(&replay);
 		FREE_AND_NULL(replay.reflog_action);
 		replay.reflog_action = xstrfmt("stack(%s)", op);
 
-		if (sequencer_continue(repo, &replay)) {
+		/*
+		 * Force GIT_SEQUENCE_EDITOR=: while sequencer_continue
+		 * runs so any autosquash / amend step doesn't open an
+		 * interactive editor. stack ops never want the user
+		 * editing the todo (the script we wrote at op-start IS
+		 * the plan), and continuing the same op must follow the
+		 * same policy.
+		 */
+		saved_seq = getenv("GIT_SEQUENCE_EDITOR");
+		saved_seq_copy = saved_seq ? xstrdup(saved_seq) : NULL;
+		setenv("GIT_SEQUENCE_EDITOR", ":", 1);
+		cont_ret = sequencer_continue(repo, &replay);
+		if (saved_seq_copy) {
+			setenv("GIT_SEQUENCE_EDITOR", saved_seq_copy, 1);
+			free(saved_seq_copy);
+		} else {
+			unsetenv("GIT_SEQUENCE_EDITOR");
+		}
+		if (cont_ret) {
 			ret = error(_("sequencer continue failed; resolve "
 				      "conflicts and retry"));
 			goto out;
