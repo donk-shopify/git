@@ -428,6 +428,54 @@ test_expect_success 'pop on a leaf branches back to parent' '
 	)
 '
 
+test_expect_success 'pop on a non-leaf branch refuses and leaves graph intact' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		A_oid=$(git rev-parse refs/heads/A) &&
+		B_parent=$(git config --local branch.B.stackParent) &&
+		test_must_fail git stack pop 2>err &&
+		test_grep "refusing to pop" err &&
+		test_grep "\-\-force" err &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/A &&
+		test "$(git rev-parse refs/heads/A)" = "$A_oid" &&
+		test "$(git rev-parse refs/stack/A)" = "$(git rev-parse refs/heads/main)" &&
+		test "$(git config --local branch.A.stackParent)" = main &&
+		test "$(git config --local branch.B.stackParent)" = "$B_parent"
+	)
+'
+
+test_expect_success 'pop --force on a non-leaf branch pops but orphans descendants' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		git switch A &&
+		git stack pop --force &&
+		test "$(git symbolic-ref HEAD)" = refs/heads/main &&
+		test_must_fail git rev-parse --verify refs/heads/A &&
+		test_must_fail git rev-parse --verify refs/stack/A &&
+		test_must_fail git config --local --get branch.A.stackParent &&
+		# B is left orphaned by design when --force is used; the
+		# user has been warned. We only assert that pop went through.
+		test -n "$(git rev-parse --verify refs/heads/B)"
+	)
+'
+
 # -------------------------------------------------------------------
 # rename (C17 tests / C18 implementation)
 # -------------------------------------------------------------------

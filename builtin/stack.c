@@ -4474,9 +4474,14 @@ out:
 static int stack_pop(int argc, const char **argv, const char *prefix,
 		     struct repository *repo)
 {
-	struct option opts[] = { OPT_END() };
+	int force = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "force", &force,
+			 N_("pop even if children still reference this branch")),
+		OPT_END(),
+	};
 	const char * const usage[] = {
-		N_("git stack pop"),
+		N_("git stack pop [--force]"),
 		NULL,
 	};
 	char *current = NULL;
@@ -4486,6 +4491,7 @@ static int stack_pop(int argc, const char **argv, const char *prefix,
 	struct strbuf stack_ref = STRBUF_INIT;
 	struct strbuf msg = STRBUF_INIT;
 	struct ref_transaction *tx = NULL;
+	struct child_check_ctx ctx = { .repo = repo };
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, opts, usage, 0);
@@ -4498,6 +4504,24 @@ static int stack_pop(int argc, const char **argv, const char *prefix,
 	if (stack_schema_read_parent(repo, current, &parent) || !parent) {
 		ret = error(_("branch '%s' has no recorded stack parent"), current);
 		goto out;
+	}
+
+	/*
+	 * Mirror stack_untrack: a non-leaf pop would orphan every child
+	 * (branch.<c>.stackParent would still name a now-deleted branch,
+	 * refs/stack/<c> would point at the deleted tip). Refuse without
+	 * --force so the user can't accidentally corrupt the graph.
+	 */
+	if (!force) {
+		ctx.target = current;
+		stack_for_each_tracked_branch(repo, child_check_cb, &ctx);
+		if (ctx.count) {
+			ret = error(_("refusing to pop '%s' while %d "
+				      "children still reference it; pass "
+				      "--force to override"),
+				    current, ctx.count);
+			goto out;
+		}
 	}
 
 	if (stack_switch_worktree(repo, parent)) {
