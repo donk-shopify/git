@@ -440,6 +440,26 @@ test_expect_success 'restack on a corrupt cycle in stackParent terminates' '
 	)
 '
 
+test_expect_success 'fold writes a stack(fold) reflog entry on HEAD (canonical tag)' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		git stack create B &&
+		test_commit b1 &&
+		# Fold B into A. Previously the HEAD symref move used
+		# "stack: fold" (no parens) which would have been skipped
+		# by stack_undo and any reflog reader keyed on the
+		# canonical stack(<op>) prefix.
+		git stack fold &&
+		git reflog HEAD | head -1 | grep -q "stack(fold)"
+	)
+'
+
 test_expect_success 'absorb walk-down loop is hop-capped against corrupt cycles' '
 	test_when_finished "rm -rf w" &&
 	git init w &&

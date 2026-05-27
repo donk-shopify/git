@@ -281,11 +281,19 @@ static int stack_for_each_tracked_branch(struct repository *repo,
  * builtin/checkout.c's `switch_branches` does for a normal branch
  * switch (research \xc2\xa74 "checkout"/"create").
  */
-static int stack_switch_worktree(struct repository *repo, const char *target)
+/*
+ * Switch HEAD to `target` and refresh the worktree to match.
+ * `op` names the calling subcommand so the reflog entries written
+ * by reset_head follow the canonical stack(<op>) contract that
+ * git stack undo (and any reflog reader) keys off.
+ */
+static int stack_switch_worktree_op(struct repository *repo,
+				    const char *target, const char *op)
 {
 	struct strbuf full = STRBUF_INIT;
 	struct reset_head_opts opts = { 0 };
 	struct object_id target_oid;
+	char *action = NULL;
 	int ret;
 
 	strbuf_addf(&full, "refs/heads/%s", target);
@@ -304,11 +312,23 @@ static int stack_switch_worktree(struct repository *repo, const char *target)
 	}
 	opts.branch = full.buf;
 	opts.oid = &target_oid;
-	opts.default_reflog_action = "stack";
+	action = xstrfmt("stack(%s)", op);
+	opts.default_reflog_action = action;
 	opts.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
 	ret = reset_head(repo, &opts);
 	strbuf_release(&full);
+	free(action);
 	return ret;
+}
+
+/*
+ * Back-compat thin wrapper. New call sites should prefer
+ * stack_switch_worktree_op so the reflog entry names the operation.
+ * The default op "switch" preserves the canonical stack(<op>) shape.
+ */
+static int stack_switch_worktree(struct repository *repo, const char *target)
+{
+	return stack_switch_worktree_op(repo, target, "switch");
 }
 
 /*
@@ -1893,13 +1913,17 @@ static int stack_modify(int argc, const char **argv, const char *prefix,
 	/* Refresh HEAD's worktree to the rewritten tip. */
 	{
 		struct reset_head_opts rh = { 0 };
+		char *action = xstrfmt("stack(%s)",
+				       add_commit ? "modify(-c)" : "modify");
 		rh.oid = &new_oid;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = action;
 		rh.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
 		if (reset_head(repo, &rh)) {
+			free(action);
 			ret = error(_("failed to refresh worktree"));
 			goto out;
 		}
+		free(action);
 	}
 
 	/* Replay descendants onto the rewritten tip via C23's driver. */
@@ -2091,7 +2115,7 @@ static int stack_squash(int argc, const char **argv, const char *prefix,
 	{
 		struct reset_head_opts rh = { 0 };
 		rh.oid = &new_oid;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = "stack(squash)";
 		rh.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
 		if (reset_head(repo, &rh)) {
 			ret = error(_("failed to refresh worktree"));
@@ -2304,10 +2328,19 @@ static int stack_fold(int argc, const char **argv, const char *prefix,
 	 * After the ref-tx commits, refs/heads/<parent> equals branch_tip,
 	 * so HEAD -> refs/heads/<parent> resolves correctly.
 	 */
-	if (refs_update_symref(get_main_ref_store(repo), "HEAD",
-			       parent_heads.buf, "stack: fold")) {
-		ret = error(_("could not switch HEAD to '%s'"), parent);
-		goto out;
+	{
+		struct strbuf fold_msg = STRBUF_INIT;
+		int sym_ret;
+		stack_reflog_msg(&fold_msg, "fold", parent);
+		sym_ret = refs_update_symref(get_main_ref_store(repo),
+					     "HEAD", parent_heads.buf,
+					     fold_msg.buf);
+		strbuf_release(&fold_msg);
+		if (sym_ret) {
+			ret = error(_("could not switch HEAD to '%s'"),
+				    parent);
+			goto out;
+		}
 	}
 
 	/* Ref transaction: advance parent, delete branch refs, reseat
@@ -2852,7 +2885,7 @@ static int stack_split_by_file(struct repository *repo,
 		rh.oid = &c1_oid;
 		rh.flags = RESET_HEAD_HARD |
 			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = "stack(split)";
 		if (reset_head(repo, &rh))
 			ret = error(_("failed to refresh worktree for '%s'"),
 				    branch);
@@ -3122,7 +3155,7 @@ static int stack_split_by_hunk(struct repository *repo,
 		rh.oid = &c1_oid;
 		rh.flags = RESET_HEAD_HARD |
 			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = "stack(split)";
 		if (reset_head(repo, &rh))
 			ret = error(_("failed to refresh worktree for '%s'"),
 				    branch);
@@ -3933,7 +3966,7 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 			}
 			dh.oid = &curhead;
 			dh.flags = RESET_HEAD_DETACH;
-			dh.default_reflog_action = "stack";
+			dh.default_reflog_action = "stack(move)";
 			if (reset_head(repo, &dh)) {
 				ret = error(_("could not detach HEAD"));
 				goto out;
@@ -3946,7 +3979,13 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 		run.leaf = leaf_tip;
 		run.head_name = head_name.buf;
 		run.update_refs = 1;
-		run.op_name = only ? "move(--only)" : "move";
+		/*
+		 * Use a single canonical op_name "move" regardless of
+		 * --only. Flags belong in the plan file, not in the
+		 * reflog/op string — the undo round-trip should not
+		 * depend on whether --only was passed.
+		 */
+		run.op_name = "move";
 		if (stack_run_sequencer(repo, &run)) {
 			ret = error(_("failed to replay '%s' chain onto '%s'"),
 				    branch, to);
@@ -3993,7 +4032,7 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 			    err.buf);
 		goto out;
 	}
-	stack_reflog_msg(&msg, only ? "move(--only)" : "move", branch);
+	stack_reflog_msg(&msg, "move", branch);
 	if (ref_transaction_update(tx, branch_stack.buf, &to_tip,
 				   &branch_base, NULL, NULL, 0,
 				   msg.buf, &err)) {
@@ -4288,7 +4327,7 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 		}
 		dh.oid = &curhead;
 		dh.flags = RESET_HEAD_DETACH;
-		dh.default_reflog_action = "stack";
+		dh.default_reflog_action = "stack(reorder)";
 		if (reset_head(repo, &dh)) {
 			ret = error(_("could not detach HEAD"));
 			goto out;
@@ -5129,7 +5168,7 @@ static int stack_abort(int argc, const char **argv, const char *prefix,
 		rh.oid = &plan.pre_branch_oid;
 		rh.flags = RESET_HEAD_HARD |
 			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = "stack(abort)";
 		if (reset_head(repo, &rh))
 			ret = error(_("could not switch HEAD back to '%s'"),
 				    plan.branch);
@@ -5228,7 +5267,7 @@ static int stack_undo(int argc, const char **argv, const char *prefix,
 		rh.oid = &ctx.pre_oid;
 		rh.flags = RESET_HEAD_HARD |
 			   RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
-		rh.default_reflog_action = "stack";
+		rh.default_reflog_action = "stack(undo)";
 		if (reset_head(repo, &rh))
 			ret = error(_("failed to refresh worktree for '%s'"),
 				    branch);
