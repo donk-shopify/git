@@ -573,10 +573,24 @@ static int stack_plan_read(struct repository *repo, const char *op,
 	}
 	p = buf.buf;
 	eol = strchr(p, '\n');
-	if (!eol || (eol - p) != (ptrdiff_t)strlen(STACK_PLAN_FORMAT_V1) ||
-	    memcmp(p, STACK_PLAN_FORMAT_V1, strlen(STACK_PLAN_FORMAT_V1))) {
-		ret = error(_("plan file %s has unexpected version header"),
+	/*
+	 * Forward-compat: accept any v<digit>+\n prefix; reject
+	 * known-newer versions with a clear message so a future v2
+	 * file processed by a v1 binary surfaces as "newer" rather
+	 * than "unexpected". v1 is the only known-good shape right
+	 * now; extend this dispatch when v2 lands.
+	 */
+	if (!eol || (eol - p) < 2 || p[0] != 'v') {
+		ret = error(_("plan file '%s' has unexpected version header"),
 			    path);
+		goto out;
+	}
+	if ((eol - p) != (ptrdiff_t)strlen(STACK_PLAN_FORMAT_V1) ||
+	    memcmp(p, STACK_PLAN_FORMAT_V1, strlen(STACK_PLAN_FORMAT_V1))) {
+		ret = error(_("plan file '%s' has a version this git stack "
+			      "does not understand; upgrade git stack or "
+			      "remove '%s' to start over"),
+			    path, path);
 		goto out;
 	}
 	p = eol + 1;
@@ -815,7 +829,13 @@ static int stack_run_sequencer(struct repository *repo,
 	replay.allow_empty = 1;
 	replay.quiet = 1;
 	sequencer_init_config(&replay);
-	free(replay.reflog_action);
+	/*
+	 * sequencer_init_config may or may not have heap-allocated
+	 * reflog_action (some code paths leave it NULL or set it from
+	 * an env var). FREE_AND_NULL is safe for either shape and
+	 * documents that we expect a clean slate before our xstrfmt.
+	 */
+	FREE_AND_NULL(replay.reflog_action);
 	replay.reflog_action = xstrfmt("stack(%s)", run->op_name);
 
 	revisions = xstrfmt("%s..%s",
@@ -933,8 +953,19 @@ static int stack_run_sequencer(struct repository *repo,
 	}
 
 out:
-	/* Plan file lives only while a sequencer run is in-flight. */
-	if (!ret && run->branch_being_mutated)
+	/*
+	 * Plan file lifecycle:
+	 *  - success: delete (the run finished cleanly).
+	 *  - pre-sequencer error (sequencer_owns_dir == 0): delete
+	 *    too — we wrote the file but the sequencer never took
+	 *    over, so a future `git stack continue` would find a
+	 *    file that does not correspond to any paused sequencer.
+	 *  - sequencer-managed error (pause-on-conflict OR a failure
+	 *    inside complete_action): keep the file so recovery
+	 *    commands can resume from it.
+	 */
+	if (run->branch_being_mutated &&
+	    (!ret || !sequencer_owns_dir))
 		stack_plan_delete(repo, run->op_name);
 	/*
 	 * Only clean up the rebase-merge directory if we created it AND
@@ -5083,7 +5114,7 @@ static int stack_continue(int argc, const char **argv, const char *prefix,
 
 	replay.action = REPLAY_INTERACTIVE_REBASE;
 	sequencer_init_config(&replay);
-	free(replay.reflog_action);
+	FREE_AND_NULL(replay.reflog_action);
 	replay.reflog_action = xstrfmt("stack(%s)", op);
 
 	if (sequencer_continue(repo, &replay)) {
@@ -5261,8 +5292,17 @@ static int stack_undo(int argc, const char **argv, const char *prefix,
 	{
 		/* HARD reset: undo rewinds aggressively per the
 		 * operating-rule 'undo is explicit user intent to
-		 * lose state'. */
+		 * lose state'. Print the OIDs being rewound from/to and
+		 * a recovery pointer (`git reflog`) so the user has a
+		 * trail back to anything they lose; mirroring how
+		 * `git stash drop` and `git rebase --abort` advertise. */
 		struct reset_head_opts rh = { 0 };
+		fprintf(stderr,
+			_("stack undo: rewinding %s from %s to %s\n"
+			  "\t(any uncommitted work is discarded; recover via "
+			  "`git reflog %s`)\n"),
+			branch, oid_to_hex(&cur), oid_to_hex(&ctx.pre_oid),
+			branch);
 		rh.branch = head_ref.buf;
 		rh.oid = &ctx.pre_oid;
 		rh.flags = RESET_HEAD_HARD |

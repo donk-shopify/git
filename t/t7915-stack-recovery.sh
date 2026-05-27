@@ -146,6 +146,38 @@ test_expect_success 'abort restores branch tip and clears plan file' '
 # undo (reflog-driven; no plan file needed)
 # -------------------------------------------------------------------
 
+test_expect_success 'undo prints rewinding-from/to OIDs and a reflog pointer' '
+	test_when_finished "rm -rf w" &&
+	git init w &&
+	(
+		cd w &&
+		test_commit base &&
+		git stack init &&
+		git stack create A &&
+		test_commit a1 &&
+		pre=$(git rev-parse refs/heads/A) &&
+		echo extra >a.t &&
+		git add a.t &&
+		git stack modify &&
+		post=$(git rev-parse refs/heads/A) &&
+		git stack undo 2>err &&
+		test_grep "rewinding A from $post to $pre" err &&
+		test_grep "git reflog A" err
+	)
+'
+
+test_expect_success 'plan-file reader rejects future versions with a clear message' '
+	test_when_finished "rm -rf w" &&
+	setup_conflict w &&
+	(
+		cd w &&
+		mkdir -p .git/stack-action &&
+		printf "v99\nop=modify\nbranch=A\n" >.git/stack-action/modify &&
+		test_must_fail git stack continue 2>err &&
+		test_grep "version this git stack does not understand" err
+	)
+'
+
 test_expect_success 'undo rewinds the last stack mutation via reflog' '
 	test_when_finished "rm -rf w" &&
 	git init w &&
