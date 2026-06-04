@@ -247,49 +247,9 @@ void load_ref_decorations(struct decoration_filter *filter, int flags)
 	}
 }
 
-/*
- * Prefixes that `git rebase --update-refs` should treat as if they were
- * `refs/heads/`. Populated by `load_branch_decorations` from the
- * `rebase.updateRefsInclude` config variable; consulted by
- * `branch_decoration_is_update_ref_target`. The canonical user is
- * `git stack`, which stores per-branch base anchors under `refs/stack/`.
- *
- * Lifetime: process-lifetime. STRING_LIST_INIT_DUP allocates strings
- * but the list is never freed -- the CLI process exits and the OS
- * reclaims. If this is ever reused inside a long-lived test harness
- * or a server, wrap with string_list_clear() in a teardown.
- */
-static struct string_list update_refs_include_prefixes = STRING_LIST_INIT_DUP;
-
-static int matches_update_refs_include(const char *refname)
-{
-	struct string_list_item *item;
-
-	/*
-	 * The list is initialised to empty; if load_branch_decorations
-	 * was never called, or was called without rebase.updateRefsInclude
-	 * set, .nr is 0 and the for_each loop does nothing. No separate
-	 * "loaded" sentinel is needed (M21 -- the previous shape carried
-	 * a redundant update_refs_include_loaded flag that duplicated
-	 * the gating already performed by decoration_loaded inside
-	 * load_branch_decorations).
-	 */
-	for_each_string_list_item(item, &update_refs_include_prefixes)
-		if (starts_with(refname, item->string))
-			return 1;
-	return 0;
-}
-
-int branch_decoration_is_update_ref_target(const char *refname)
-{
-	return starts_with(refname, "refs/heads/") ||
-		matches_update_refs_include(refname);
-}
-
 void load_branch_decorations(void)
 {
 	if (!decoration_loaded) {
-		const struct string_list *include_cfg = NULL;
 		struct string_list decorate_refs_exclude = STRING_LIST_INIT_NODUP;
 		struct string_list decorate_refs_exclude_config = STRING_LIST_INIT_NODUP;
 		struct string_list decorate_refs_include = STRING_LIST_INIT_NODUP;
@@ -300,26 +260,6 @@ void load_branch_decorations(void)
 		};
 
 		string_list_append(&decorate_refs_include, "refs/heads/");
-
-		/*
-		 * Widen the namespace that `--update-refs` is willing to
-		 * carry through a rebase. The canonical user is `git stack`,
-		 * which stores per-branch base anchors under `refs/stack/`
-		 * and asks the user to set `rebase.updateRefsInclude` so
-		 * those refs are decorated alongside `refs/heads/`. The
-		 * extension is opt-in via config and has no effect on repos
-		 * that don't set the variable.
-		 */
-		if (!repo_config_get_string_multi(the_repository,
-						 "rebase.updaterefsinclude",
-						 &include_cfg) && include_cfg) {
-			for (size_t i = 0; i < include_cfg->nr; i++) {
-				const char *p = include_cfg->items[i].string;
-				string_list_append(&decorate_refs_include, p);
-				string_list_append(&update_refs_include_prefixes, p);
-			}
-		}
-
 		load_ref_decorations(&decoration_filter, 0);
 
 		string_list_clear(&decorate_refs_exclude, 0);
