@@ -3,6 +3,7 @@
 
 #include "builtin.h"
 #include "abspath.h"
+#include "cache-tree.h"
 #include "commit-reach.h"
 #include "read-cache-ll.h"
 #include "commit.h"
@@ -984,6 +985,319 @@ out_branch:
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 4 — lifecycle: create, delete, pop, rename.                  */
+/* ------------------------------------------------------------------ */
+
+static int stack_validate_new_name(const char *name)
+{
+	if (starts_with(name, "refs/"))
+		return error(_("branch name '%s' must be a short branch name, "
+			       "not a fully-qualified ref"), name);
+	if (check_refname_format(name, REFNAME_ALLOW_ONELEVEL))
+		return error(_("'%s' is not a valid branch name"), name);
+	return 0;
+}
+
+static int stack_branch_exists(struct repository *repo, const char *name)
+{
+	struct object_id oid;
+	return stack_read_branch_tip(repo, name, &oid) == 0;
+}
+
+static int stack_create(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack create <name>"),
+		NULL,
+	};
+	const char *name;
+	char *current = NULL;
+	struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT, err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct object_id head_oid;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	name = argv[0];
+
+	if (stack_validate_new_name(name))
+		return -1;
+
+	current = stack_current_branch(repo);
+	if (!current)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (!strcmp(current, name)) {
+		ret = error(_("branch '%s' is the current branch"), name);
+		goto out;
+	}
+	if (stack_branch_exists(repo, name)) {
+		ret = error(_("branch '%s' already exists"), name);
+		goto out;
+	}
+
+	if (refs_read_ref(get_main_ref_store(repo), "HEAD", &head_oid)) {
+		ret = error(_("could not resolve HEAD"));
+		goto out;
+	}
+
+	strbuf_addf(&ref, "refs/heads/%s", name);
+	strbuf_addf(&msg, "stack(create): %s", name);
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_update(tx, ref.buf, &head_oid,
+				   null_oid(the_hash_algo), NULL, NULL, 0,
+				   msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	if (stack_switch_worktree(repo, name)) {
+		ret = -1;
+		goto out;
+	}
+
+	/* Fold any staged changes into a first commit on the child. */
+	repo_read_index(repo);
+	if (repo_index_has_changes(repo, NULL, NULL)) {
+		struct object_id tree_oid, new_commit;
+		struct commit_list *parents = NULL;
+		char *idx_path = repo_git_path(repo, "index");
+		struct commit *parent_commit;
+		struct strbuf cmsg = STRBUF_INIT, amsg = STRBUF_INIT;
+
+		if (write_index_as_tree(&tree_oid, repo->index, idx_path,
+					WRITE_TREE_SILENT, NULL)) {
+			free(idx_path);
+			ret = error(_("failed to write tree from index"));
+			goto out;
+		}
+		free(idx_path);
+
+		parent_commit = lookup_commit_reference(repo, &head_oid);
+		if (!parent_commit) {
+			ret = error(_("could not look up parent commit"));
+			goto out;
+		}
+		commit_list_insert(parent_commit, &parents);
+		strbuf_addf(&cmsg, "stack: create %s (staged changes)\n", name);
+		if (commit_tree_extended(cmsg.buf, cmsg.len, &tree_oid, parents,
+					 &new_commit, NULL, NULL, NULL,
+					 NULL)) {
+			free_commit_list(parents);
+			strbuf_release(&cmsg);
+			ret = error(_("failed to create commit"));
+			goto out;
+		}
+		free_commit_list(parents);
+		strbuf_release(&cmsg);
+
+		strbuf_addf(&amsg, "stack(create): %s (staged changes)", name);
+		ret = refs_update_ref(get_main_ref_store(repo), amsg.buf,
+				      ref.buf, &new_commit, &head_oid, 0,
+				      UPDATE_REFS_DIE_ON_ERR);
+		strbuf_release(&amsg);
+		if (ret)
+			goto out;
+		if (stack_switch_worktree(repo, name)) {
+			ret = -1;
+			goto out;
+		}
+	}
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	free(current);
+	strbuf_release(&ref);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
+
+static int stack_delete_ref(struct repository *repo, const char *branch,
+			    const char *op)
+{
+	struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT, err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	int ret = 0;
+
+	strbuf_addf(&ref, "refs/heads/%s", branch);
+	strbuf_addf(&msg, "stack(%s): %s", op, branch);
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_delete(tx, ref.buf, NULL, NULL, 0, msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+	}
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&ref);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
+
+static int stack_delete(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int force = 0;
+	struct option opts[] = {
+		OPT_BOOL('f', "force", &force, N_("delete even if unmerged")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack delete <branch> [--force]"),
+		NULL,
+	};
+	const char *branch;
+	char *current = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	branch = argv[0];
+
+	if (!stack_branch_exists(repo, branch))
+		return error(_("branch '%s' does not exist"), branch);
+
+	current = stack_current_branch(repo);
+	if (current && !strcmp(current, branch)) {
+		ret = error(_("branch '%s' is checked out; switch away first"),
+			    branch);
+		goto out;
+	}
+
+	ret = stack_delete_ref(repo, branch, "delete");
+out:
+	free(current);
+	return ret;
+}
+
+static int stack_pop(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack pop [<trunk>]"),
+		NULL,
+	};
+	const char *trunk_arg = NULL;
+	char *branch = NULL, *parent = NULL;
+	struct change_set cs;
+	int ret = 0, idx, cs_ok = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc >= 1)
+		trunk_arg = argv[0];
+	if (argc > 1)
+		usage_with_options(usage, opts);
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+
+	if (stack_build(repo, branch, trunk_arg, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+	if (cs.members[idx].parent == STACK_PARENT_TRUNK)
+		parent = xstrdup(cs.trunk);
+	else
+		parent = xstrdup(cs.members[cs.members[idx].parent].name);
+
+	/* Switch to the parent before deleting the branch we are on. */
+	if (stack_switch_worktree(repo, parent)) {
+		ret = -1;
+		goto out;
+	}
+	ret = stack_delete_ref(repo, branch, "pop");
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(branch);
+	free(parent);
+	return ret;
+}
+
+static int stack_rename(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack rename <new>"),
+		NULL,
+	};
+	const char *newname;
+	char *current = NULL;
+	struct strbuf oldref = STRBUF_INIT, newref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1)
+		usage_with_options(usage, opts);
+	newname = argv[0];
+
+	if (stack_validate_new_name(newname))
+		return -1;
+
+	current = stack_current_branch(repo);
+	if (!current)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (!strcmp(current, newname)) {
+		ret = 0; /* nothing to do */
+		goto out;
+	}
+	if (stack_branch_exists(repo, newname)) {
+		ret = error(_("branch '%s' already exists"), newname);
+		goto out;
+	}
+
+	strbuf_addf(&oldref, "refs/heads/%s", current);
+	strbuf_addf(&newref, "refs/heads/%s", newname);
+	strbuf_addf(&msg, "stack(rename): %s -> %s", current, newname);
+
+	/*
+	 * refs_rename_ref moves the ref and, when HEAD pointed at the old
+	 * branch, updates the HEAD symref to follow it.
+	 */
+	if (refs_rename_ref(get_main_ref_store(repo), oldref.buf, newref.buf,
+			    msg.buf)) {
+		ret = error(_("could not rename '%s' to '%s'"), current,
+			    newname);
+		goto out;
+	}
+
+	/* Retarget HEAD to follow the renamed branch. */
+	if (refs_update_symref(get_main_ref_store(repo), "HEAD", newref.buf,
+			       msg.buf)) {
+		ret = error(_("renamed '%s' but could not move HEAD"), newname);
+		goto out;
+	}
+
+out:
+	free(current);
+	strbuf_release(&oldref);
+	strbuf_release(&newref);
+	strbuf_release(&msg);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Stubs for commands implemented in later phases.                    */
 /* ------------------------------------------------------------------ */
 
@@ -1001,10 +1315,6 @@ static int stack_pending(const char *name)
 	}
 
 STACK_STUB(stack_prune, "prune")
-STACK_STUB(stack_create, "create")
-STACK_STUB(stack_delete, "delete")
-STACK_STUB(stack_pop, "pop")
-STACK_STUB(stack_rename, "rename")
 STACK_STUB(stack_modify, "modify")
 STACK_STUB(stack_squash, "squash")
 STACK_STUB(stack_fold, "fold")
