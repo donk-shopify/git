@@ -1298,6 +1298,119 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 7 — stack prune.                                             */
+/* ------------------------------------------------------------------ */
+
+static int stack_remote_has(struct repository *repo, const char *remote,
+			    const char *branch)
+{
+	struct strbuf ref = STRBUF_INIT;
+	struct object_id oid;
+	int found;
+
+	strbuf_addf(&ref, "refs/remotes/%s/%s", remote, branch);
+	found = refs_read_ref(get_main_ref_store(repo), ref.buf, &oid) == 0;
+	strbuf_release(&ref);
+	return found;
+}
+
+static int stack_prune(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	int dry_run = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("list what would be pruned without deleting")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack prune <remote> [<branch>] [<trunk>] [--dry-run]"),
+		NULL,
+	};
+	const char *remote, *branch_arg = NULL, *trunk_arg = NULL;
+	char *branch = NULL, *current = NULL;
+	struct change_set cs;
+	struct strbuf err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	int ret = 0, cs_ok = 0, deletions = 0;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc < 1)
+		usage_with_options(usage, opts);
+	remote = argv[0];
+	if (argc >= 2)
+		branch_arg = argv[1];
+	if (argc >= 3)
+		trunk_arg = argv[2];
+	if (argc > 3)
+		usage_with_options(usage, opts);
+
+	branch = stack_entry_branch(repo, branch_arg);
+	if (!branch) {
+		ret = error(_("HEAD is detached; check out a branch first"));
+		goto out;
+	}
+	current = stack_current_branch(repo);
+
+	if (stack_build(repo, branch, trunk_arg, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+
+	if (!dry_run) {
+		tx = ref_store_transaction_begin(get_main_ref_store(repo), 0,
+						 &err);
+		if (!tx) {
+			ret = error("%s", err.buf);
+			goto out;
+		}
+	}
+
+	for (i = 0; i < cs.nr; i++) {
+		const char *name = cs.members[i].name;
+		struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT;
+
+		if (stack_remote_has(repo, remote, name))
+			continue;
+		if (current && !strcmp(current, name)) {
+			warning(_("'%s' is checked out; keeping it"), name);
+			continue;
+		}
+		if (dry_run) {
+			printf("%s\n", name);
+			continue;
+		}
+		strbuf_addf(&ref, "refs/heads/%s", name);
+		strbuf_addf(&msg, "stack(prune): %s", name);
+		if (ref_transaction_delete(tx, ref.buf, NULL, NULL, 0, msg.buf,
+					   &err)) {
+			strbuf_release(&ref);
+			strbuf_release(&msg);
+			ret = error("%s", err.buf);
+			goto out;
+		}
+		deletions++;
+		strbuf_release(&ref);
+		strbuf_release(&msg);
+	}
+
+	if (!dry_run && deletions && ref_transaction_commit(tx, &err))
+		ret = error("%s", err.buf);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(branch);
+	free(current);
+	strbuf_release(&err);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Stubs for commands implemented in later phases.                    */
 /* ------------------------------------------------------------------ */
 
@@ -1314,7 +1427,6 @@ static int stack_pending(const char *name)
 		return stack_pending(label);                               \
 	}
 
-STACK_STUB(stack_prune, "prune")
 STACK_STUB(stack_modify, "modify")
 STACK_STUB(stack_squash, "squash")
 STACK_STUB(stack_fold, "fold")
