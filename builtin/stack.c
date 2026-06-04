@@ -2,18 +2,26 @@
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
 #include "builtin.h"
+#include "abspath.h"
 #include "commit-reach.h"
+#include "read-cache-ll.h"
 #include "commit.h"
 #include "config.h"
+#include "dir.h"
 #include "gettext.h"
 #include "hash.h"
 #include "hex.h"
 #include "object-name.h"
 #include "parse-options.h"
+#include "path.h"
 #include "refs.h"
 #include "repository.h"
+#include "reset.h"
+#include "sequencer.h"
 #include "strbuf.h"
 #include "string-list.h"
+#include "strvec.h"
+#include "wt-status.h"
 
 /*
  * git stack — a topology-derived stacked-branch toolkit.
@@ -576,6 +584,406 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 3 — splice engine and stack rebase.                          */
+/* ------------------------------------------------------------------ */
+
+/* Refuse to run while a native git operation is mid-flight (C7). */
+static int stack_check_no_inflight(struct repository *repo)
+{
+	struct wt_status_state state = { 0 };
+	int inflight = 0;
+	const char *kind = NULL;
+
+	wt_status_get_state(repo, &state, 0);
+	if (state.merge_in_progress) {
+		inflight = 1;
+		kind = "merge";
+	} else if (state.am_in_progress) {
+		inflight = 1;
+		kind = "am";
+	} else if (state.rebase_in_progress ||
+		   state.rebase_interactive_in_progress) {
+		inflight = 1;
+		kind = "rebase";
+	} else if (state.cherry_pick_in_progress) {
+		inflight = 1;
+		kind = "cherry-pick";
+	} else if (state.revert_in_progress) {
+		inflight = 1;
+		kind = "revert";
+	} else if (state.bisect_in_progress) {
+		inflight = 1;
+		kind = "bisect";
+	}
+	wt_status_state_free_buffers(&state);
+	if (inflight)
+		return error(_("refusing to run while a %s is in progress; "
+			       "resolve or abort it first"), kind);
+	return 0;
+}
+
+/* Reattach HEAD to <target> and refresh the worktree to its tip. */
+static int stack_switch_worktree(struct repository *repo, const char *target)
+{
+	struct strbuf full = STRBUF_INIT;
+	struct reset_head_opts opts = { 0 };
+	struct object_id target_oid;
+	int ret;
+
+	strbuf_addf(&full, "refs/heads/%s", target);
+	if (refs_read_ref(get_main_ref_store(repo), full.buf, &target_oid)) {
+		strbuf_release(&full);
+		return error(_("could not read '%s'"), full.buf);
+	}
+	opts.branch = full.buf;
+	opts.oid = &target_oid;
+	opts.default_reflog_action = (char *)"stack(rebase)";
+	opts.flags = RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+	ret = reset_head(repo, &opts);
+	strbuf_release(&full);
+	return ret;
+}
+
+enum splice_result {
+	SPLICE_OK = 0,
+	SPLICE_CONFLICT = 1,
+	SPLICE_ERROR = -1,
+};
+
+/*
+ * Replay the commits in <base>..<leaf> onto <onto> via the sequencer, leaving
+ * HEAD detached at the rebuilt tip on success. Direct C-API only (C6). Returns
+ * 0 on a clean replay, >0 on a conflict pause (native rebase state persists),
+ * <0 on a setup error.
+ */
+static int stack_run_splice_sequencer(struct repository *repo,
+				      struct commit *onto,
+				      const char *onto_name,
+				      const struct object_id *base,
+				      const struct object_id *leaf)
+{
+	struct replay_opts replay = REPLAY_OPTS_INIT;
+	struct todo_list todo_list = TODO_LIST_INIT;
+	struct strvec script_args = STRVEC_INIT;
+	struct string_list commands = STRING_LIST_INIT_DUP;
+	unsigned flags = TODO_LIST_ABBREVIATE_CMDS;
+	char *revisions = NULL, *shortrev = NULL, *merge_dir = NULL;
+	struct strbuf path = STRBUF_INIT;
+	int created_merge_dir = 0, sequencer_owns_dir = 0;
+	int ret = 0;
+
+	replay.action = REPLAY_INTERACTIVE_REBASE;
+	replay.allow_ff = 1;
+	replay.allow_empty = 1;
+	replay.quiet = 1;
+	sequencer_init_config(&replay);
+	FREE_AND_NULL(replay.reflog_action);
+	replay.reflog_action = xstrdup("stack(rebase)");
+
+	revisions = xstrfmt("%s..%s", oid_to_hex(base), oid_to_hex(leaf));
+	shortrev = xstrdup(revisions);
+
+	merge_dir = repo_git_path(repo, "rebase-merge");
+	if (!is_directory(merge_dir)) {
+		if (safe_create_dir_in_gitdir(repo, merge_dir)) {
+			ret = error_errno(_("could not create %s"), merge_dir);
+			goto out;
+		}
+		created_merge_dir = 1;
+	}
+	refs_delete_reflog(get_main_ref_store(repo), "REBASE_HEAD");
+	strbuf_addf(&path, "%s/interactive", merge_dir);
+	write_file(path.buf, "%s", "");
+	strbuf_release(&path);
+
+	/*
+	 * head_name is deliberately NULL: the caller is the sole authority
+	 * for advancing refs/heads/<branch>; HEAD is left detached at the
+	 * rebuilt tip and the caller commits the per-branch ref move (C7).
+	 */
+	if (write_basic_state(&replay, NULL, onto, leaf)) {
+		ret = error(_("could not write rebase state"));
+		goto out;
+	}
+
+	strvec_pushl(&script_args, "", revisions, NULL);
+	if (sequencer_make_script(repo, &todo_list.buf, &script_args, flags)) {
+		ret = error(_("could not generate todo list"));
+		goto out;
+	}
+
+	discard_index(repo->index);
+	if (todo_list_parse_insn_buffer(repo, &replay, todo_list.buf.buf,
+					&todo_list)) {
+		ret = error(_("unusable todo list"));
+		goto out;
+	}
+
+	{
+		const char *saved_seq = getenv("GIT_SEQUENCE_EDITOR");
+		char *saved_seq_copy = saved_seq ? xstrdup(saved_seq) : NULL;
+		setenv("GIT_SEQUENCE_EDITOR", ":", 1);
+		sequencer_owns_dir = 1;
+		ret = complete_action(repo, &replay, flags, shortrev, onto_name,
+				      onto, leaf, &commands,
+				      0 /* autosquash */, 0 /* update_refs */,
+				      &todo_list);
+		if (saved_seq_copy) {
+			setenv("GIT_SEQUENCE_EDITOR", saved_seq_copy, 1);
+			free(saved_seq_copy);
+		} else {
+			unsetenv("GIT_SEQUENCE_EDITOR");
+		}
+	}
+
+	/* A non-zero return with the sequencer owning the dir is a pause. */
+	if (ret && sequencer_owns_dir)
+		ret = SPLICE_CONFLICT;
+
+out:
+	if (ret && created_merge_dir && !sequencer_owns_dir &&
+	    merge_dir && is_directory(merge_dir)) {
+		struct strbuf rm = STRBUF_INIT;
+		strbuf_addstr(&rm, merge_dir);
+		remove_dir_recursively(&rm, 0);
+		strbuf_release(&rm);
+	}
+	free(merge_dir);
+	replay_opts_release(&replay);
+	todo_list_release(&todo_list);
+	strvec_clear(&script_args);
+	string_list_clear(&commands, 0);
+	free(revisions);
+	free(shortrev);
+	return ret;
+}
+
+/*
+ * Splice one branch: replay <old_base>..<leaf_tip> onto <onto> and commit the
+ * branch's ref move in its own transaction (C7). new_tip_out receives the
+ * rebuilt tip on success.
+ */
+static int stack_splice_one(struct repository *repo, const char *branch,
+			    struct commit *onto, const char *onto_name,
+			    const struct object_id *old_base,
+			    const struct object_id *leaf_tip,
+			    struct object_id *new_tip_out)
+{
+	const struct object_id *onto_oid = &onto->object.oid;
+	struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct object_id newtip;
+	int ret = SPLICE_OK;
+
+	/* Already based on the target: nothing to replay. */
+	if (oideq(old_base, onto_oid)) {
+		oidcpy(new_tip_out, leaf_tip);
+		return SPLICE_OK;
+	}
+
+	strbuf_addf(&ref, "refs/heads/%s", branch);
+	strbuf_addf(&msg, "stack(rebase): %s", branch);
+
+	/*
+	 * Coincident branch (no commits of its own): there is nothing to
+	 * replay, so simply replant the ref on the new parent tip.
+	 */
+	if (oideq(old_base, leaf_tip)) {
+		oidcpy(&newtip, onto_oid);
+	} else {
+		ret = stack_run_splice_sequencer(repo, onto, onto_name,
+						 old_base, leaf_tip);
+		if (ret)
+			goto out;
+		if (refs_read_ref(get_main_ref_store(repo), "HEAD", &newtip)) {
+			ret = error(_("could not read rebuilt HEAD"));
+			goto out;
+		}
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_update(tx, ref.buf, &newtip, leaf_tip, NULL, NULL,
+				   0, msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error(_("could not update '%s': %s"), ref.buf, err.buf);
+		goto out;
+	}
+	oidcpy(new_tip_out, &newtip);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&ref);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
+
+/* Mark idx and every transitive descendant of idx in scope. */
+static void scope_mark_subtree(const struct change_set *cs, int idx,
+			       char *in_scope)
+{
+	size_t j;
+	in_scope[idx] = 1;
+	for (j = 0; j < cs->nr; j++)
+		if (cs->members[j].parent == idx)
+			scope_mark_subtree(cs, (int)j, in_scope);
+}
+
+/* Mark idx and every in-tree ancestor (the leg up to the root). */
+static void scope_mark_leg(const struct change_set *cs, int idx,
+			   char *in_scope)
+{
+	while (idx >= 0) {
+		in_scope[idx] = 1;
+		idx = cs->members[idx].parent;
+	}
+}
+
+struct dfs_order_ctx {
+	int *order;
+	size_t nr;
+};
+
+static void dfs_order_cb(const struct change_set *cs UNUSED, int idx, void *data)
+{
+	struct dfs_order_ctx *ctx = data;
+	ctx->order[ctx->nr++] = idx;
+}
+
+static int stack_rebase(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int only = 0, all = 0, descendants = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "only", &only,
+			 N_("rebase only the current branch")),
+		OPT_BOOL(0, "all", &all,
+			 N_("rebase the entire stack")),
+		OPT_BOOL(0, "descendants", &descendants,
+			 N_("rebase the current branch and its descendants")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack rebase [<branch>] [<trunk>] [--only] [--all] [--descendants]"),
+		NULL,
+	};
+	char *branch = NULL;
+	const char *branch_arg = NULL, *trunk_arg = NULL;
+	struct change_set cs;
+	char *in_scope = NULL;
+	int *order = NULL;
+	struct object_id *cur_tip = NULL;
+	struct dfs_order_ctx octx;
+	int ret = 0, idx;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc >= 1)
+		branch_arg = argv[0];
+	if (argc >= 2)
+		trunk_arg = argv[1];
+	if (argc > 2)
+		usage_with_options(usage, opts);
+
+	branch = stack_entry_branch(repo, branch_arg);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out_branch;
+	}
+
+	if (stack_build(repo, branch, trunk_arg, &cs)) {
+		ret = -1;
+		goto out_branch;
+	}
+
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	in_scope = xcalloc(cs.nr, sizeof(*in_scope));
+	if (all) {
+		for (i = 0; i < cs.nr; i++)
+			in_scope[i] = 1;
+	} else if (only || descendants) {
+		in_scope[idx] = 1;
+		if (descendants)
+			scope_mark_subtree(&cs, idx, in_scope);
+	} else {
+		scope_mark_leg(&cs, idx, in_scope);
+	}
+
+	/* DFS order guarantees parents are spliced before their children. */
+	order = xcalloc(cs.nr, sizeof(*order));
+	octx.order = order;
+	octx.nr = 0;
+	stack_dfs(&cs, dfs_order_cb, &octx);
+
+	cur_tip = xcalloc(cs.nr, sizeof(*cur_tip));
+	for (i = 0; i < cs.nr; i++)
+		oidcpy(&cur_tip[i], &cs.members[i].tip);
+
+	for (i = 0; i < octx.nr; i++) {
+		int m = order[i];
+		struct stack_member *mem = &cs.members[m];
+		const struct object_id *onto_oid;
+		const char *onto_name;
+		struct commit *onto;
+		struct object_id newtip;
+
+		if (!in_scope[m])
+			continue;
+
+		if (mem->parent == STACK_PARENT_TRUNK) {
+			onto_oid = &cs.trunk_tip;
+			onto_name = cs.trunk;
+		} else {
+			onto_oid = &cur_tip[mem->parent];
+			onto_name = cs.members[mem->parent].name;
+		}
+		onto = lookup_commit_reference(repo, onto_oid);
+		if (!onto) {
+			ret = error(_("could not parse parent commit of '%s'"),
+				    mem->name);
+			goto out;
+		}
+
+		ret = stack_splice_one(repo, mem->name, onto, onto_name,
+				       &mem->branch_point, &mem->tip, &newtip);
+		if (ret == SPLICE_CONFLICT) {
+			error(_("rebase of '%s' hit a conflict; "
+				"resume support arrives with 'git stack continue'"),
+			      mem->name);
+			ret = -1;
+			goto out;
+		} else if (ret) {
+			ret = -1;
+			goto out;
+		}
+		oidcpy(&cur_tip[m], &newtip);
+	}
+
+	/* Reattach HEAD to the entry branch at its rebuilt tip. */
+	ret = stack_switch_worktree(repo, branch);
+
+out:
+	change_set_clear(&cs);
+out_branch:
+	free(in_scope);
+	free(order);
+	free(cur_tip);
+	free(branch);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Stubs for commands implemented in later phases.                    */
 /* ------------------------------------------------------------------ */
 
@@ -592,7 +1000,6 @@ static int stack_pending(const char *name)
 		return stack_pending(label);                               \
 	}
 
-STACK_STUB(stack_rebase, "rebase")
 STACK_STUB(stack_prune, "prune")
 STACK_STUB(stack_create, "create")
 STACK_STUB(stack_delete, "delete")
