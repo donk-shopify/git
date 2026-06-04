@@ -854,6 +854,75 @@ static void dfs_order_cb(const struct change_set *cs UNUSED, int idx, void *data
 	ctx->order[ctx->nr++] = idx;
 }
 
+/*
+ * Splice every in-scope member of an already-built change-set onto its rebuilt
+ * parent, in DFS order (parents before children). cs.members[].tip and
+ * .branch_point must hold the pre-operation values so each splice replays the
+ * member's own commits onto the live parent ref. On success HEAD is reattached
+ * to reattach_branch. Returns 0, or <0 on error/conflict.
+ */
+static int stack_splice_members(struct repository *repo, struct change_set *cs,
+				const char *in_scope,
+				const char *reattach_branch)
+{
+	int *order = xcalloc(cs->nr, sizeof(*order));
+	struct object_id *cur_tip = xcalloc(cs->nr, sizeof(*cur_tip));
+	struct dfs_order_ctx octx = { .order = order, .nr = 0 };
+	int ret = 0;
+	size_t i;
+
+	stack_dfs(cs, dfs_order_cb, &octx);
+	for (i = 0; i < cs->nr; i++)
+		oidcpy(&cur_tip[i], &cs->members[i].tip);
+
+	for (i = 0; i < octx.nr; i++) {
+		int m = order[i];
+		struct stack_member *mem = &cs->members[m];
+		const struct object_id *onto_oid;
+		const char *onto_name;
+		struct commit *onto;
+		struct object_id newtip;
+
+		if (!in_scope[m])
+			continue;
+
+		if (mem->parent == STACK_PARENT_TRUNK) {
+			onto_oid = &cs->trunk_tip;
+			onto_name = cs->trunk;
+		} else {
+			onto_oid = &cur_tip[mem->parent];
+			onto_name = cs->members[mem->parent].name;
+		}
+		onto = lookup_commit_reference(repo, onto_oid);
+		if (!onto) {
+			ret = error(_("could not parse parent commit of '%s'"),
+				    mem->name);
+			goto done;
+		}
+
+		ret = stack_splice_one(repo, mem->name, onto, onto_name,
+				       &mem->branch_point, &mem->tip, &newtip);
+		if (ret == SPLICE_CONFLICT) {
+			error(_("rebase of '%s' hit a conflict; resume support "
+				"arrives with 'git stack continue'"), mem->name);
+			ret = -1;
+			goto done;
+		} else if (ret) {
+			ret = -1;
+			goto done;
+		}
+		oidcpy(&cur_tip[m], &newtip);
+	}
+
+	if (reattach_branch)
+		ret = stack_switch_worktree(repo, reattach_branch);
+
+done:
+	free(order);
+	free(cur_tip);
+	return ret;
+}
+
 static int stack_rebase(int argc, const char **argv, const char *prefix,
 			struct repository *repo)
 {
@@ -875,9 +944,6 @@ static int stack_rebase(int argc, const char **argv, const char *prefix,
 	const char *branch_arg = NULL, *trunk_arg = NULL;
 	struct change_set cs;
 	char *in_scope = NULL;
-	int *order = NULL;
-	struct object_id *cur_tip = NULL;
-	struct dfs_order_ctx octx;
 	int ret = 0, idx;
 	size_t i;
 
@@ -906,7 +972,8 @@ static int stack_rebase(int argc, const char **argv, const char *prefix,
 	idx = change_set_index(&cs, branch);
 	if (idx < 0) {
 		ret = error(_("'%s' is not a member of the stack"), branch);
-		goto out;
+		change_set_clear(&cs);
+		goto out_branch;
 	}
 
 	in_scope = xcalloc(cs.nr, sizeof(*in_scope));
@@ -921,65 +988,11 @@ static int stack_rebase(int argc, const char **argv, const char *prefix,
 		scope_mark_leg(&cs, idx, in_scope);
 	}
 
-	/* DFS order guarantees parents are spliced before their children. */
-	order = xcalloc(cs.nr, sizeof(*order));
-	octx.order = order;
-	octx.nr = 0;
-	stack_dfs(&cs, dfs_order_cb, &octx);
+	ret = stack_splice_members(repo, &cs, in_scope, branch);
 
-	cur_tip = xcalloc(cs.nr, sizeof(*cur_tip));
-	for (i = 0; i < cs.nr; i++)
-		oidcpy(&cur_tip[i], &cs.members[i].tip);
-
-	for (i = 0; i < octx.nr; i++) {
-		int m = order[i];
-		struct stack_member *mem = &cs.members[m];
-		const struct object_id *onto_oid;
-		const char *onto_name;
-		struct commit *onto;
-		struct object_id newtip;
-
-		if (!in_scope[m])
-			continue;
-
-		if (mem->parent == STACK_PARENT_TRUNK) {
-			onto_oid = &cs.trunk_tip;
-			onto_name = cs.trunk;
-		} else {
-			onto_oid = &cur_tip[mem->parent];
-			onto_name = cs.members[mem->parent].name;
-		}
-		onto = lookup_commit_reference(repo, onto_oid);
-		if (!onto) {
-			ret = error(_("could not parse parent commit of '%s'"),
-				    mem->name);
-			goto out;
-		}
-
-		ret = stack_splice_one(repo, mem->name, onto, onto_name,
-				       &mem->branch_point, &mem->tip, &newtip);
-		if (ret == SPLICE_CONFLICT) {
-			error(_("rebase of '%s' hit a conflict; "
-				"resume support arrives with 'git stack continue'"),
-			      mem->name);
-			ret = -1;
-			goto out;
-		} else if (ret) {
-			ret = -1;
-			goto out;
-		}
-		oidcpy(&cur_tip[m], &newtip);
-	}
-
-	/* Reattach HEAD to the entry branch at its rebuilt tip. */
-	ret = stack_switch_worktree(repo, branch);
-
-out:
 	change_set_clear(&cs);
 out_branch:
 	free(in_scope);
-	free(order);
-	free(cur_tip);
 	free(branch);
 	return ret;
 }
@@ -1298,6 +1311,444 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 5 — rewrite & restructure: modify, squash, fold, move.       */
+/* ------------------------------------------------------------------ */
+
+/* Extract a commit's full message (subject + body). Caller frees. */
+static char *stack_commit_message(struct repository *repo,
+				  struct commit *commit)
+{
+	const char *buf = repo_get_commit_buffer(repo, commit, NULL);
+	const char *msg = strstr(buf, "\n\n");
+	char *out = xstrdup(msg ? msg + 2 : "");
+	repo_unuse_commit_buffer(repo, commit, buf);
+	return out;
+}
+
+/* Write the index as a tree, requiring a clean (mergeable) index. */
+static int stack_index_tree(struct repository *repo, struct object_id *out)
+{
+	char *idx_path = repo_git_path(repo, "index");
+	int ret;
+	repo_read_index(repo);
+	ret = write_index_as_tree(out, repo->index, idx_path,
+				  WRITE_TREE_SILENT, NULL);
+	free(idx_path);
+	return ret;
+}
+
+/* Update refs/heads/<branch> -> new, with an old-value guard. */
+static int stack_update_branch(struct repository *repo, const char *branch,
+			       const struct object_id *new,
+			       const struct object_id *old, const char *op)
+{
+	struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT;
+	int ret;
+	strbuf_addf(&ref, "refs/heads/%s", branch);
+	strbuf_addf(&msg, "stack(%s): %s", op, branch);
+	ret = refs_update_ref(get_main_ref_store(repo), msg.buf, ref.buf, new,
+			      old, 0, UPDATE_REFS_DIE_ON_ERR);
+	strbuf_release(&ref);
+	strbuf_release(&msg);
+	return ret;
+}
+
+/*
+ * Build the descendants-only scope for a member: the subtree rooted at idx with
+ * idx itself excluded. Used by modify/squash after the member tip has already
+ * been mutated in place.
+ */
+static char *stack_descendants_scope(struct change_set *cs, int idx)
+{
+	char *scope = xcalloc(cs->nr, sizeof(*scope));
+	scope_mark_subtree(cs, idx, scope);
+	scope[idx] = 0;
+	return scope;
+}
+
+static int stack_modify(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	int commit_new = 0;
+	const char *message = NULL;
+	struct option opts[] = {
+		OPT_BOOL('c', "commit", &commit_new,
+			 N_("add a new commit instead of amending HEAD")),
+		OPT_STRING('m', "message", &message, N_("message"),
+			   N_("commit message for --commit")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack modify [-c] [-m <msg>]"),
+		NULL,
+	};
+	char *branch = NULL, *msg = NULL;
+	struct change_set cs;
+	char *scope = NULL;
+	struct commit *head_commit;
+	struct object_id head_oid, tree_oid, new_commit;
+	struct commit_list *parents = NULL;
+	int ret = 0, idx, cs_ok = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (refs_read_ref(get_main_ref_store(repo), "HEAD", &head_oid)) {
+		ret = error(_("could not resolve HEAD"));
+		goto out;
+	}
+	head_commit = lookup_commit_reference(repo, &head_oid);
+	if (!head_commit) {
+		ret = error(_("could not parse HEAD"));
+		goto out;
+	}
+
+	/* Build the change-set before mutating so old bases are captured. */
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	if (stack_index_tree(repo, &tree_oid)) {
+		ret = error(_("failed to write tree from index"));
+		goto out;
+	}
+
+	if (commit_new) {
+		commit_list_insert(head_commit, &parents);
+		msg = xstrdup(message ? message : "stack: modify");
+	} else {
+		/* Amend: reuse HEAD's parents and message. */
+		struct commit_list *p;
+		for (p = head_commit->parents; p; p = p->next)
+			commit_list_insert(p->item, &parents);
+		/* commit_list_insert reverses; rebuild in order. */
+		free_commit_list(parents);
+		parents = NULL;
+		{
+			struct commit_list **tail = &parents;
+			for (p = head_commit->parents; p; p = p->next)
+				tail = &commit_list_insert(p->item, tail)->next;
+		}
+		msg = message ? xstrdup(message)
+			      : stack_commit_message(repo, head_commit);
+	}
+
+	if (commit_tree_extended(msg, strlen(msg), &tree_oid, parents,
+				 &new_commit, NULL, NULL, NULL, NULL)) {
+		ret = error(_("failed to create commit"));
+		goto out;
+	}
+
+	if (stack_update_branch(repo, branch, &new_commit, &head_oid,
+				"modify")) {
+		ret = -1;
+		goto out;
+	}
+	if (stack_switch_worktree(repo, branch)) {
+		ret = -1;
+		goto out;
+	}
+
+	/* Re-splice descendants onto the rebuilt tip. */
+	oidcpy(&cs.members[idx].tip, &new_commit);
+	scope = stack_descendants_scope(&cs, idx);
+	ret = stack_splice_members(repo, &cs, scope, branch);
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free_commit_list(parents);
+	free(scope);
+	free(branch);
+	free(msg);
+	return ret;
+}
+
+static int stack_squash(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	const char *message = NULL;
+	struct option opts[] = {
+		OPT_STRING('m', "message", &message, N_("message"),
+			   N_("message for the squashed commit")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack squash [-m <msg>]"),
+		NULL,
+	};
+	char *branch = NULL, *msg = NULL;
+	struct change_set cs;
+	char *scope = NULL;
+	struct commit *tip_commit, *base_commit;
+	struct object_id tree_oid, new_commit;
+	struct commit_list *parents = NULL;
+	int ret = 0, idx, cs_ok = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	tip_commit = lookup_commit_reference(repo, &cs.members[idx].tip);
+	base_commit = lookup_commit_reference(repo, &cs.members[idx].branch_point);
+	if (!tip_commit || !base_commit) {
+		ret = error(_("could not parse branch commits"));
+		goto out;
+	}
+	if (oideq(&cs.members[idx].tip, &cs.members[idx].branch_point)) {
+		ret = error(_("'%s' has no commits to squash"), branch);
+		goto out;
+	}
+
+	/* One commit carrying the branch tip's tree, parented on the base. */
+	oidcpy(&tree_oid, get_commit_tree_oid(tip_commit));
+	commit_list_insert(base_commit, &parents);
+	msg = xstrdup(message ? message : stack_commit_message(repo, tip_commit));
+	if (commit_tree_extended(msg, strlen(msg), &tree_oid, parents,
+				 &new_commit, NULL, NULL, NULL, NULL)) {
+		ret = error(_("failed to create commit"));
+		goto out;
+	}
+
+	if (stack_update_branch(repo, branch, &new_commit, &cs.members[idx].tip,
+				"squash")) {
+		ret = -1;
+		goto out;
+	}
+	if (stack_switch_worktree(repo, branch)) {
+		ret = -1;
+		goto out;
+	}
+
+	oidcpy(&cs.members[idx].tip, &new_commit);
+	scope = stack_descendants_scope(&cs, idx);
+	ret = stack_splice_members(repo, &cs, scope, branch);
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free_commit_list(parents);
+	free(scope);
+	free(branch);
+	free(msg);
+	return ret;
+}
+
+static int stack_fold(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	int keep = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "keep", &keep,
+			 N_("keep the folded branch ref")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack fold [--keep]"),
+		NULL,
+	};
+	char *branch = NULL, *parent = NULL;
+	struct change_set cs;
+	char *scope = NULL;
+	int ret = 0, idx, pidx, cs_ok = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+	pidx = cs.members[idx].parent;
+	if (pidx == STACK_PARENT_TRUNK) {
+		ret = error(_("cannot fold the root change into the trunk"));
+		goto out;
+	}
+	parent = xstrdup(cs.members[pidx].name);
+
+	/*
+	 * Fold = advance the parent ref to this branch's tip (the parent
+	 * already is this branch's base, so the branch is parent + its own
+	 * commits in a line). Advance the parent ref, re-splice the folded
+	 * branch's children onto the parent (which also reattaches HEAD to
+	 * the parent), then drop the child. No early worktree switch: a reset
+	 * while HEAD still names the branch we are mutating corrupts the
+	 * cache-tree.
+	 */
+	if (stack_update_branch(repo, parent, &cs.members[idx].tip,
+				&cs.members[pidx].tip, "fold")) {
+		ret = -1;
+		goto out;
+	}
+
+	/* Children of the folded branch re-splice onto the parent's new tip. */
+	oidcpy(&cs.members[pidx].tip, &cs.members[idx].tip);
+	scope = stack_descendants_scope(&cs, idx);
+	if (stack_splice_members(repo, &cs, scope, parent)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (!keep)
+		ret = stack_delete_ref(repo, branch, "fold");
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(scope);
+	free(branch);
+	free(parent);
+	return ret;
+}
+
+static int stack_move(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	int only = 0;
+	const char *to = NULL;
+	struct option opts[] = {
+		OPT_STRING(0, "to", &to, N_("branch"),
+			   N_("new parent branch (or trunk)")),
+		OPT_BOOL(0, "only", &only,
+			 N_("move only this branch, leaving descendants")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack move <branch> --to <new-parent> [--only]"),
+		NULL,
+	};
+	char *entry = NULL;
+	const char *branch;
+	struct change_set cs;
+	char *scope = NULL;
+	int ret = 0, idx, np, cs_ok = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc != 1 || !to)
+		usage_with_options(usage, opts);
+	branch = argv[0];
+
+	if (stack_check_no_inflight(repo))
+		return -1;
+
+	entry = stack_current_branch(repo);
+	if (!entry)
+		return error(_("HEAD is detached; check out a branch first"));
+
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	if (!strcmp(to, cs.trunk)) {
+		np = STACK_PARENT_TRUNK;
+	} else {
+		np = change_set_index(&cs, to);
+		if (np < 0) {
+			ret = error(_("'%s' is not a member of the stack"), to);
+			goto out;
+		}
+	}
+
+	/* Refuse to reparent onto self or a descendant (would cycle). */
+	if (np == idx) {
+		ret = error(_("cannot move '%s' onto itself"), branch);
+		goto out;
+	}
+	if (np != STACK_PARENT_TRUNK) {
+		char *sub = xcalloc(cs.nr, sizeof(*sub));
+		int bad;
+		scope_mark_subtree(&cs, idx, sub);
+		bad = sub[np];
+		free(sub);
+		if (bad) {
+			ret = error(_("cannot move '%s' onto its own descendant '%s'"),
+				    branch, to);
+			goto out;
+		}
+	}
+
+	/*
+	 * Reparent in the change-set, then splice. branch_point still holds
+	 * the merge-base with the OLD parent (the splice's old base), so
+	 * stack_splice_members replays only the branch's own commits onto the
+	 * new parent's live tip.
+	 */
+	cs.members[idx].parent = np;
+
+	scope = xcalloc(cs.nr, sizeof(*scope));
+	if (only)
+		scope[idx] = 1;
+	else
+		scope_mark_subtree(&cs, idx, scope);
+
+	ret = stack_splice_members(repo, &cs, scope, entry);
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(scope);
+	free(entry);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Phase 7 — stack prune.                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1427,11 +1878,7 @@ static int stack_pending(const char *name)
 		return stack_pending(label);                               \
 	}
 
-STACK_STUB(stack_modify, "modify")
-STACK_STUB(stack_squash, "squash")
-STACK_STUB(stack_fold, "fold")
 STACK_STUB(stack_split, "split")
-STACK_STUB(stack_move, "move")
 STACK_STUB(stack_reorder, "reorder")
 STACK_STUB(stack_absorb, "absorb")
 STACK_STUB(stack_continue, "continue")
