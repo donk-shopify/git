@@ -3,484 +3,142 @@ git-stack(1)
 
 NAME
 ----
-git-stack - Manage stacked branches
+git-stack - Manage stacked branches derived from git topology
 
 
 SYNOPSIS
 --------
 [verse]
-'git stack' <subcommand> [<options>]
+'git stack show' [<branch>] [<trunk>] [--parent] [--children] [--porcelain]
+'git stack rebase' [<branch>] [<trunk>] [--only] [--all] [--descendants]
+'git stack prune' <remote> [<branch>] [<trunk>] [--dry-run]
+'git stack create' <name>
+'git stack delete' <branch> [--force]
+'git stack pop' [<trunk>]
+'git stack rename' <new>
+'git stack modify' [-c] [-m <msg>]
+'git stack squash' [-m <msg>]
+'git stack fold' [--keep]
+'git stack move' <branch> --to <new-parent> [--only]
 
 
 DESCRIPTION
 -----------
+A *stack* is a set of branches that fork from a long-lived integration
+branch (the *trunk*, e.g. `main`) at a single commit and build on one
+another, possibly fanning out into a tree. `git stack` treats a stack as a
+region of pure git topology: relationships are recomputed on demand from the
+branch refs plus the trunk, using only `merge-base` and ref containment.
 
-Manage stacks of dependent local branches. A "stack" is an ordered chain
-of branches in which each branch has a recorded parent branch and tracks
-the parent's tip at the moment the child was last seated.
+Nothing about a stack is persisted. There are *no* extra refs and *no*
+config entries that record parent identity, base anchors, the trunk, or any
+other stack state. This has two consequences:
 
-Stack metadata lives entirely inside Git's normal machinery:
+* **Minimal.** Deleting, renaming, or rewriting branches needs no
+  bookkeeping; the graph simply re-derives. There is no metadata to leave
+  half-written or stale.
 
-`stack.trunk`::
-	Local config string naming the trunk branch (e.g.
-	`refs/heads/main`).
+* **Transferable by construction.** Because a stack is only its ordinary
+  branch refs, publishing it is `git push <remote> <branch>...` and
+  reconstituting it elsewhere is `git fetch` followed by `git stack show`.
+  No config or repo-private refs need to be copied.
 
-`branch.<branch>.stackParent`::
-	Local config string recording the parent branch's name. Names are
-	insensitive to history rewrites.
+The trunk is never stored. It is taken from an optional argument, otherwise
+auto-detected from `origin/HEAD`, then `main`, then `master`.
 
-`refs/stack/<branch>`::
-	Regular ref recording the parent's tip at the moment `<branch>`
-	was last seated. The commit value of this ref is what
-	`git rebase --update-refs` carries through rebases (see
-	`rebase.updateRefsInclude` in linkgit:git-rebase[1]).
-
-This division — the parent's *name* in config, the parent's *commit* in
-the refs namespace — is what lets stack relationships maintain themselves
-through arbitrary rebases without bookkeeping by `git stack` itself.
-
-Network operations (publish to a forge, drive a server-side merge train,
-reconstruct a stack from a server-side store) are explicitly out of scope
-for `git stack`. They are expected to be provided by an external tool
-that drives `git stack` for local mutations and uses plain `git fetch` /
-`git push` for the wire.
+Every command that starts an operation refuses to run on a detached HEAD;
+check out a branch first so the change-set is unambiguous.
 
 
-METADATA SCHEMA
----------------
+THE CHANGE-SET ALGORITHM
+------------------------
+Given any member branch, the full stacked forest is reconstructed in four
+phases:
 
-`git stack` keeps three pieces of state per tracked branch, each in its
-natural home:
-
-* `stack.trunk` (local config) records the stack's trunk branch.
-* `branch.<name>.stackParent` (local config) records the parent's
-  *name*. Names are insensitive to history rewrites and are renamed
-  explicitly by `git stack rename`.
-* `refs/stack/<name>` (regular ref) records the parent's *tip commit*
-  at the moment `<name>` was last seated. This commit lies inside
-  the rebased range whenever the parent is rebased with
-  `--update-refs`, which is what carries the base anchor along for
-  free (see linkgit:git-rebase[1]).
-
-Mutators that touch both stores order their writes config-first,
-ref-transaction-second, so a crash mid-write leaves either no change or
-a config-only state that re-running `git stack track` / `git stack
-untrack` reconciles. All ref updates from `git stack` mutators tag
-their reflog message as `stack(<op>): <branch>` so `git stack undo` can
-recognise them later.
+1. *Fork commit* `FORK = merge-base(<branch>, <trunk>)`. Every member of a
+   stack yields the same `FORK`, so the result is identical no matter which
+   member you start from.
+2. *Members.* Candidate branches are those that contain `FORK`; a candidate
+   is a member when `merge-base(candidate, trunk) == FORK`. This excludes
+   unrelated stacks that fork from the trunk at a different commit.
+3. *Parents.* Each member's parent is its closest in-tree ancestor branch.
+   A member with no in-tree ancestor is the *root change*; its parent is the
+   trunk. Two members sharing an exact tip (e.g. a freshly created child)
+   are ordered by branch age, the elder being the parent.
+4. *Walk.* A depth-first traversal from the root change visits every member.
 
 
 COMMANDS
 --------
-'init' [--reinit] [<trunk>]::
-	Declare the stack's trunk branch and enable stack-aware rebase
-	for this repository.
-+
-`<trunk>` is the short name of the branch (e.g. `main`) and must
-resolve to an existing `refs/heads/<trunk>`. When omitted, the trunk
-is autodetected: first by reading `refs/remotes/origin/HEAD`, then by
-falling back to a local `main`, then `master`.
-+
-Writes two values to the repository's local config:
-+
-* `stack.trunk = refs/heads/<trunk>`
-* `rebase.updateRefsInclude = refs/stack/` (idempotent: a re-run with
-  `--reinit` does not duplicate the entry).
-+
-Without `--reinit`, refuses to run if `stack.trunk` is already set.
+`show`::
+	Print the change-set. The default forest prints each member as
+	`{branch}:{tip} -> {parent}:{branch-point}`. `--parent` prints only the
+	inferred parent of `<branch>`; `--children` prints its inferred
+	children. `--porcelain` emits stable, tab-separated columns.
 
-'track' [<branch>] --parent <parent>::
-	Record `<parent>` as `<branch>`'s parent (defaulting to the
-	current branch). Writes `branch.<branch>.stackParent` and
-	`refs/stack/<branch>` atomically (config first, ref-tx second).
-	Refuses if `<parent>` does not resolve to a local branch or if
-	the assignment would close a cycle in the recorded parent graph.
-+
-If `<branch>` is already tracked, `track` is a pure
-structure-changing reparent: it rewrites the schema but does NOT
-replay `<branch>`'s commits onto the new parent. Prints a hint
-suggesting `git stack restack` to bring the worktree consistent
-with the new parent pointer.
+`rebase`::
+	Replay each member's own commits onto its rebuilt parent, bottom-up.
+	With no scope flag the *leg* from the root change down to the named (or
+	current) branch is rebased. `--only` rebases just the current branch;
+	`--descendants` rebases it and everything below it; `--all` rebases the
+	whole stack. The flags combine to a union. Each branch that replays
+	cleanly commits its ref move in its own transaction, so a conflict
+	pauses with prior branches already landed. The trunk is taken locally;
+	no fetch is performed.
 
-'untrack' [--force] [<branch>]::
-	Forget `<branch>`'s parent: delete `refs/stack/<branch>` and
-	clear `branch.<branch>.stackParent`. Refuses when other
-	tracked branches still record `<branch>` as their parent unless
-	`--force` is passed.
+`prune`::
+	Delete the local stack members that do not exist on `<remote>`, judged
+	from remote-tracking refs already present (no fetch). The checked-out
+	branch is protected. `--dry-run` lists what would be pruned.
 
-'parent' [--porcelain] [<branch>]::
-	Print `<branch>`'s recorded parent (defaulting to the current
-	branch). Exits 1 if the branch is not tracked. With
-	`--porcelain`, the output is a single tab-separated record
-	`<branch>\t<parent>` instead of the bare parent name.
+`create`::
+	Create a child branch off the current branch and switch to it. Staged
+	changes are committed onto the new child.
 
-'children' [--porcelain] [<branch>]::
-	List every tracked branch that records `<branch>` as its
-	parent, sorted, one per line. With `--porcelain`, the output
-	is a tab-separated `<parent>\t<child>` record per line.
+`delete`::
+	Delete a branch ref. The checked-out branch is protected; children
+	re-root automatically.
+
+`pop`::
+	Delete the current branch and switch HEAD to its inferred parent.
+
+`rename`::
+	Rename the current branch and move HEAD to follow it.
+
+`modify`::
+	Amend HEAD (or, with `-c`, add a commit) and re-splice descendants.
+
+`squash`::
+	Collapse the current branch's commits into one (`-m` for the message)
+	and re-splice descendants.
+
+`fold`::
+	Fold the current branch's commits into its parent and delete the
+	branch (unless `--keep`); the branch's children re-splice onto the
+	parent.
+
+`move`::
+	Reparent `<branch>` onto `--to <new-parent>`. The default carries
+	descendants; `--only` moves just the branch.
 
 
-PORCELAIN OUTPUT
+TRANSFER EXAMPLE
 ----------------
+Publish a stack and reconstitute it in another clone with no copied state:
 
-Subcommands accept `--porcelain` to emit a tab-separated, one-record-
-per-line format suitable for piping into external tools. Each
-subcommand documents its column layout in its COMMANDS entry.
+----
+# author
+git push origin A B C
 
-'create' <name>::
-	Create `<name>` on top of the current branch, record
-	`branch.<name>.stackParent` = current and `refs/stack/<name>` =
-	HEAD, switch HEAD to `<name>`, and (if the index has staged
-	changes relative to HEAD) commit them in-place on the new
-	branch via `write_index_as_tree` + `commit_tree_extended`.
-	The ref + stack creates land in a single ref transaction so a
-	crash mid-create leaves either no change or a fully created
-	branch.
+# collaborator
+git fetch origin
+git checkout B
+git stack show
+----
 
-'modify' [-c] [-m <msg>]::
-	Replace the current branch's tip with a new commit built from
-	the index, then replay every descendant chain onto the new
-	tip via the sequencer with `rebase.updateRefsInclude` widening
-	the carry to `refs/stack/`. Two modes:
-+
-* default (amend): the new commit's parents are HEAD's parents, so
-  the branch's history depth stays the same. Reuses HEAD's commit
-  message unless `-m <msg>` is given.
-* `-c, --commit`: the new commit's parent is HEAD, so the branch
-  grows by one commit. `-m <msg>` provides the message; otherwise
-  the branch name is used as a placeholder.
-+
-The branch ref update is reflog-tagged `stack(modify)` (or
-`stack(modify(-c))` for `-c`); descendant replays are reflog-tagged
-`stack(restack-children)`. HEAD is restored to the modified branch
-after the replay so `modify` is observably a no-op on HEAD beyond
-advancing the current branch's tip. Refuses on a frozen branch (see
-`stack freeze`).
+The collaborator's `git stack show` rebuilds the identical forest from the
+fetched branch refs alone.
 
-'squash' [-m <msg>]::
-	Collapse every commit on the current branch onto the recorded
-	base (`refs/stack/<B>`) into a single commit and replay
-	descendants. The squashed commit's tree equals HEAD's tree
-	(squash does not touch the index or worktree). Its parent is
-	the base commit. Refuses with a clear message if the branch
-	has only one commit on its base or if the recorded base is not
-	an ancestor of HEAD.
-+
-By default the message is the chronological concatenation of every
-squashed commit's subject (oldest first, one per blank-separated
-paragraph). `-m <msg>` overrides this.
-+
-The branch ref update is reflog-tagged `stack(squash)`; descendant
-replays are reflog-tagged `stack(restack-children)`. HEAD is restored
-to the squashed branch after the replay. Refuses on a frozen branch.
-
-'fold' [--keep]::
-	Absorb the current branch into its recorded stack parent and
-	reseat every direct child onto the parent. Two paths:
-+
-* fast path -- when the parent's tip is already an ancestor of the
-  current branch's tip, the parent ref is fast-forwarded to the
-  branch's tip. No commits are rewritten.
-* sequencer path -- otherwise the current branch's
-  `refs/stack/<B>..<B-tip>` range is replayed onto the parent's
-  current tip via the sequencer, then the parent is fast-forwarded
-  to the replayed tip.
-+
-After the chosen path runs, the folded branch's `refs/heads/<B>`
-and `refs/stack/<B>` are deleted (unless `--keep` is given, which
-preserves `refs/heads/<B>` but still clears the stack metadata) and
-`branch.<B>.stackParent` is removed. Every direct child of the
-folded branch has its `branch.<c>.stackParent` rewritten to name the
-parent, and its `refs/stack/<c>` reseated at the parent's new tip.
-All ref updates ride in a single transaction; the config writes
-happen first per the atomic-write rule.
-+
-HEAD is symref'd to `refs/heads/<parent>` before the ref
-transaction commits so deleting `refs/heads/<B>` does not leave HEAD
-dangling. The worktree already matches the new parent tip in both
-paths, so no `unpack-trees` runs in the fast path. Refuses on a
-frozen branch or frozen parent.
-
-'split' --by-commit <name> [<name>...]::
-	Split the current branch at commit boundaries. The current
-	branch keeps the OLDEST commits and each subsequent commit is
-	assigned to a new branch in the order the names appear: the
-	first named branch is parented at the current branch, the
-	second is parented at the first, and so on. Each new branch
-	gets exactly one commit (a 3-commit branch split with two new
-	names produces a 3-branch linear chain).
-+
-The current branch must have at least `<name-count> + 1` commits on
-its base; otherwise the split is refused with "not enough commits".
-Any name already taken by a local branch is also refused with
-"already exists".
-+
-The operation does not rewrite any commits -- it only repoints
-`refs/heads/<branch>` to the boundary commit and creates each new
-branch (with its `refs/stack/<name>` and `branch.<name>.stackparent`)
-in a single ref transaction. HEAD stays on the current branch.
-
-'split' --by-file <pathspec> <name>::
-	Move the pathspec-matching changes out of the tip commit into
-	a new branch ABOVE the current one. The current branch's tip
-	is rewritten to a new commit whose tree has the pathspec
-	entries restored to the parent's version (or deleted if not in
-	parent); the new branch sits on top with the original tree.
-+
-Refuses when the current branch is not tracked, when the pathspec
-matches no changes between the tip and its parent, or when the new
-name already exists. The current branch's worktree is hard-reset to
-the rewritten tip so the moved files disappear locally until the
-user switches up to the new branch; HEAD stays on the current
-branch.
-
-'split' --by-hunk <name>::
-	Interactively select hunks from the tip commit's parent-to-tip
-	diff. Selected hunks ('y') STAY in the current branch's new
-	tip; unselected hunks ('n') are lifted to the new branch
-	above. Mirrors `git add -p`'s interaction: 'y' / 'n' / 'q' /
-	'a' / 'd' / '/' / 's' / 'e' / '?'.
-+
-Implementation reuses `run_add_p_index` from `add-patch.h` to drive
-the picker against a temp on-disk index seeded with the tip's
-parent's tree. Refuses if no hunks were selected (current would
-lose every change) or every hunk was selected (nothing would move
-out). The current branch's worktree is hard-reset to the rewritten
-tip; HEAD stays on the current branch.
-
-'absorb'::
-	Route staged hunks to the nearest stack ancestor that last
-	touched them.
-
-'move' --to <branch> [--only]::
-	Replay the current branch and its descendants onto `<branch>`,
-	then reparent the current branch onto it.
-+
-The new parent must be a tracked stack branch (it has a recorded
-`refs/stack/<branch>`); the trunk does not qualify. Refuses if
-`<branch>` is a descendant of the current branch (cycle), if either
-branch is frozen, or if the current branch has a diamond subtree
-(move each leaf chain separately).
-+
-Mechanics: the range `refs/stack/<B>..<leaf-tip>` is replayed onto
-`<branch>`'s tip via the sequencer with `update_refs=1`. Before the
-sequencer runs HEAD is detached so the sequencer's
-`add_decorations_to_list` does not exclude `refs/heads/<B>` from the
-update-refs list (HEAD-equals-branch is a deliberate exclusion in
-upstream sequencer.c, intended to defer to its head-name finalization
-which `git stack` does not use). After replay the moved branch's
-`branch.<B>.stackparent` is rewritten to `<branch>` (config first per
-the atomic-write rule) and `refs/stack/<B>` is reseated at
-`<branch>`'s tip in a single ref transaction. HEAD is then restored
-to the moved branch.
-+
-Descendants of the moved branch travel with it: their commits are
-rebased by the sequencer, their `refs/heads/<c>` advance via
-`do_update_refs`, and their `refs/stack/<c>` advance via the
-`rebase.updateRefsInclude` config (set by `git stack init`). Their
-`branch.<c>.stackparent` values are unchanged because the parent
-chain inside the subtree stays the same.
-+
-With `--only`, only the named branch's own commits ride along.
-Descendants are left in an intentionally inconsistent state: their
-`refs/heads/<c>` and tree still describe the pre-move topology, but
-their `branch.<c>.stackparent` still names the moved branch (which
-is now in a new position). Their `refs/stack/<c>` is explicitly
-rewound to its pre-move value (the sequencer's update-refs would
-have advanced it; the ref-tx writes it back) so a subsequent
-`git stack restack` from the moved branch replays each descendant's
-own commits onto the moved branch's new tip without re-applying the
-moved branch's commits a second time. This is the bug-prone case
-called out in research \xc2\xa73.3.
-
-'reorder' <branch> <branch> [<branch>...]::
-	Rewrite the order of branches in a contiguous segment of the
-	stack. The named branches are the segment in the desired new
-	order, listed from bottom to top. The first named branch is
-	reparented onto the original external parent of the segment;
-	every subsequent named branch is reparented onto its
-	predecessor in the new chain.
-+
-The named set must cover a contiguous segment of the current stack
-exactly. Omitting a middle branch is refused with "does not cover"
-(its descendants would be orphaned); naming branches with two
-different external parents is refused for the same reason.
-+
-Mechanics: a manual todo list (built via the C32 helpers) emits
-picks for each named branch's pre-reorder commits in the new order.
-The sequencer detaches HEAD at the external parent's tip, runs the
-picks, and leaves HEAD at the top of the new chain. The
-post-sequencer block walks HEAD's first-parent chain peeling each
-branch's commit count to reconstruct every new branch tip, then
-rewrites every named branch's `branch.<X>.stackparent` (config first)
-and `refs/heads/<X>` + `refs/stack/<X>` (single ref transaction).
-HEAD is restored to the bottom of the new chain. Refuses if any
-named branch is frozen.
-
-'restack'::
-	Replay every descendant of the current branch onto its current
-	parent. Uses `stack_restack_children` (the same helper that
-	`modify` / `squash` / `fold` invoke for descendant replay), so
-	the semantics are identical: each direct child's
-	`refs/stack/<C>..<leaf-tip>` range is replayed onto the
-	current branch's tip via the sequencer with `update_refs=1`,
-	and the `refs/stack/<C>` ref advances to the new parent tip.
-+
-The current branch itself is not modified by restack -- only its
-descendants are replayed -- so the freeze gate is not consulted on
-the invoking branch. Frozen descendants are skipped (this consults
-the gate per the operating rule). HEAD is restored to the invoking
-branch after the replay so `restack` is observably a no-op on HEAD.
-+
-Each `refs/stack/<descendant>` reflog ends up with a top entry
-tagged `stack(restack-children)` -- the post-success path writes
-either a value-changing update or a reflog-only entry for every
-descendant in the chain, so `git stack undo` can later identify and
-roll back the restack.
-
-'delete' <branch>::
-	Delete `<branch>` and repoint each direct child's
-	`refs/stack/<c>` at the deleted branch's parent's tip, while
-	rewriting each child's `branch.<c>.stackParent` to name the
-	new parent. The deletion + repoint land in a single ref
-	transaction.
-+
-Descendants beyond direct children currently require the restack
-driver, which lands in C23 of the implementation plan; until then,
-`delete` refuses when grandchildren are present.
-
-'pop'::
-	Switch HEAD to the recorded parent of the current branch, then
-	delete `refs/heads/<current>` + `refs/stack/<current>` and clear
-	`branch.<current>.stackParent`. The worktree contents survive
-	the switch (reset_head() runs without RESET_HEAD_HARD).
-
-'rename' <newname>::
-	Rename the current branch to `<newname>`, rewriting
-	`refs/heads/<old>` -> `refs/heads/<newname>`, `refs/stack/<old>`
-	-> `refs/stack/<newname>`, every child's
-	`branch.<child>.stackParent`, and HEAD (if it pointed at the
-	renamed branch). The branch + base-anchor rewrites land in a
-	single ref transaction.
-
-'prune-merged' [--against <ref>]::
-	Delete every tracked branch whose tip is an ancestor of
-	`<ref>` (defaulting to `stack.trunk`). Internally calls the
-	`delete` path once per merged branch in reverse-topological
-	order. Inherits the leafy-children restriction from
-	`delete` until C23 lands the restack driver.
-
-'absorb'::
-	Take the user's staged changes and route each modified file
-	to the most recent ancestor commit in the stack that touched
-	that file, creating one `fixup!` commit per target. The
-	sequencer then runs with `autosquash=1` to collapse the
-	fixups into their targets. Per-file routing (rather than
-	per-hunk via `blame.h`) is the v1 shape; the contract is
-	forward-compatible with finer routing. Refuses on untracked
-	branches and when no changes are staged. Paths with no
-	touching ancestor in the chain absorb into the current branch.
-
-'continue'::
-	Resume a stack operation that paused on conflict. Reads the
-	plan file at `$GIT_DIR/stack-action/<op>`, runs
-	`sequencer_continue` with `replay.reflog_action = stack(<op>)`,
-	and removes the plan file on success. Refuses if no plan file
-	is present.
-
-'abort'::
-	Abandon a paused stack operation. Restores the recorded
-	`branch_being_mutated` to its `pre_branch_oid` (both read from
-	the plan file), then calls `sequencer_remove_state` to tear
-	down `$GIT_DIR/rebase-merge`, deletes the plan file, and HARD-
-	resets the worktree to the restored tip so any conflict
-	markers from the paused sequencer are wiped. Refuses if no
-	plan file is present.
-
-'undo'::
-	Roll back the last stack mutation on the current branch by
-	walking its reflog for the most recent entry whose message
-	starts with `stack(`. The old-value of that entry becomes the
-	new tip; a HARD reset wipes any in-flight worktree changes
-	since the operating-rule says undo is explicit user intent to
-	lose state. No plan file involvement (the reflog is the
-	source of truth).
-
-'freeze' [<branch>]::
-	Set `stack.frozen.<branch>` = `true` (defaults to the current
-	branch). Commit-replaying and structure-changing mutators
-	(modify, squash, fold, split, move, reorder) refuse to run on
-	a frozen branch. `restack` instead SKIPS frozen descendants
-	without dying, per research \xc2\xa74 'freeze'.
-
-'unfreeze' [<branch>]::
-	Clear `stack.frozen.<branch>`.
-
-'checkout' [<branch>] [--porcelain]::
-	Switch HEAD to a named stack branch (uses
-	`stack_switch_worktree`). With no argument, refuses with an
-	"ambiguous" message; `--porcelain` instead emits every
-	tracked branch on its own line so external tools can layer
-	interactive selection on top.
-
-'up' [<n>] [--porcelain]::
-	Walk HEAD `<n>` hops up the stack (default 1). Each hop
-	requires a unique child; a diamond is ambiguous and refuses.
-	`--porcelain` on ambiguity emits the candidate list.
-
-'down' [<n>] [--porcelain]::
-	Walk HEAD `<n>` hops down the stack (default 1). Saturates
-	at the stack boundary: if the next parent is not a tracked
-	branch (the trunk), the walk stops there without error.
-
-'top' [--porcelain]::
-	Walk to the deepest descendant in the current chain. Refuses
-	on a diamond subtree.
-
-'bottom' [--porcelain]::
-	Walk to the topmost trunk-rooted ancestor (the branch whose
-	stackparent is not itself tracked).
-
-
-CONFIGURATION
--------------
-
-Configuration variables introduced and consumed by `git stack` are
-documented at the commit that introduces each variable. The variables in
-this category are:
-
-`stack.trunk`::
-	Fully-qualified ref name of the trunk branch (e.g.
-	`refs/heads/main`). Written by `git stack init`; consulted by
-	every subcommand that needs to know the bottom of the stack.
-
-`rebase.updateRefsInclude`::
-	Core Git config (multi-valued) listing ref-namespace prefixes
-	that `git rebase --update-refs` will carry through a rebase in
-	addition to `refs/heads/`. `git stack init` adds `refs/stack/`
-	so base anchors travel with their parents automatically.
-`branch.<name>.stackParent`::
-	Parent branch name (e.g. `main`). Written by `git stack track`
-	and cleared by `git stack untrack`. Names are insensitive to
-	history rewrites; the matching commit-valued anchor lives in
-	`refs/stack/<name>`.
-* `stack.frozen.<name>` — written by `git stack freeze` /
-  `git stack unfreeze`.
-
-
-SEE ALSO
---------
-linkgit:git-rebase[1], linkgit:git-config[1]
-
-
-PERFORMANCE
------------
-
-Baseline performance numbers for the restack driver are tracked by
-`t/perf/p7910-stack.sh`. The harness runs `git stack restack`
-against linear stacks of 3, 10, 25, and 100 branches, and against
-diamond stacks of 3, 10, and 25 leaves. Use `make test-perf` from
-the test directory to reproduce.
 
 GIT
 ---
