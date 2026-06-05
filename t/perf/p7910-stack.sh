@@ -27,7 +27,16 @@ do
 		build_linear_stack '"$count"'
 	'
 
-	test_perf "show, $count branches" '
+	# Cold cache: every iteration re-derives from topology (Phases 2-3),
+	# so drop the cache before each run.
+	test_perf "show (cold cache), $count branches" '
+		rm -rf .git/stacks &&
+		git stack show --porcelain >/dev/null
+	'
+
+	# Warm cache: prime it once, then every iteration answers from the
+	# record with cheap ref reads only (no ancestry/merge-base walk).
+	test_perf "show (warm cache), $count branches" '
 		git stack show --porcelain >/dev/null
 	'
 
