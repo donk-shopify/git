@@ -3,6 +3,7 @@
 
 #include "builtin.h"
 #include "abspath.h"
+#include "advice.h"
 #include "cache-tree.h"
 #include "commit-reach.h"
 #include "read-cache-ll.h"
@@ -14,6 +15,8 @@
 #include "gettext.h"
 #include "hash.h"
 #include "hex.h"
+#include "merge-ort.h"
+#include "branch.h"
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
@@ -593,8 +596,258 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* stage1 — durable stack-rebase plan (operation state, not a stack    */
+/* schema; C8). It lives beside git's native rebase state under         */
+/* $GIT_DIR/stack-rebase/, is deleted on completion/abort, and is never */
+/* pushed. Deleting it merely aborts the in-flight operation.           */
+/* ------------------------------------------------------------------ */
+
+#define STACK_PLAN_SUBDIR "stack-rebase"
+
+/* One splice the plan intends to perform (parents before children). */
+struct stack_plan_step {
+	char *branch;			/* member being rebuilt */
+	char *parent;			/* parent branch, or NULL for trunk */
+	struct object_id old_base;	/* merge-base(branch, parent), pre-op */
+	struct object_id leaf_tip;	/* branch tip to replay, pre-op */
+	int done;			/* per-branch tx already committed */
+};
+
+/* A branch the operation will move, recorded so `abort` can restore it. */
+struct stack_pre_image {
+	char *branch;
+	struct object_id oid;
+};
+
+struct stack_plan {
+	char *op;			/* reflog/op label, e.g. "rebase" */
+	char *trunk;			/* short trunk name */
+	struct object_id trunk_tip;	/* trunk tip at plan-build time */
+	char *reattach;			/* branch to reattach HEAD to, or NULL */
+	int cursor;			/* next step index to attempt */
+	struct stack_plan_step *steps;
+	size_t step_nr, step_alloc;
+	struct stack_pre_image *pre;
+	size_t pre_nr, pre_alloc;
+	char **fin_delete;		/* branches to delete after all steps */
+	size_t fin_nr, fin_alloc;
+};
+
+static void stack_plan_init(struct stack_plan *p)
+{
+	memset(p, 0, sizeof(*p));
+}
+
+static void stack_plan_clear(struct stack_plan *p)
+{
+	size_t i;
+	free(p->op);
+	free(p->trunk);
+	free(p->reattach);
+	for (i = 0; i < p->step_nr; i++) {
+		free(p->steps[i].branch);
+		free(p->steps[i].parent);
+	}
+	free(p->steps);
+	for (i = 0; i < p->pre_nr; i++)
+		free(p->pre[i].branch);
+	free(p->pre);
+	for (i = 0; i < p->fin_nr; i++)
+		free(p->fin_delete[i]);
+	free(p->fin_delete);
+	memset(p, 0, sizeof(*p));
+}
+
+static char *stack_plan_dir(struct repository *repo)
+{
+	return repo_git_path(repo, STACK_PLAN_SUBDIR);
+}
+
+static char *stack_plan_path(struct repository *repo)
+{
+	return repo_git_path(repo, STACK_PLAN_SUBDIR "/plan");
+}
+
+static int stack_plan_exists(struct repository *repo)
+{
+	char *path = stack_plan_path(repo);
+	int e = file_exists(path);
+	free(path);
+	return e;
+}
+
+static void stack_plan_remove(struct repository *repo)
+{
+	char *dir = stack_plan_dir(repo);
+	struct strbuf sb = STRBUF_INIT;
+	strbuf_addstr(&sb, dir);
+	remove_dir_recursively(&sb, 0);
+	strbuf_release(&sb);
+	free(dir);
+}
+
+static void stack_plan_add_pre(struct stack_plan *p, const char *branch,
+			       const struct object_id *oid)
+{
+	ALLOC_GROW(p->pre, p->pre_nr + 1, p->pre_alloc);
+	p->pre[p->pre_nr].branch = xstrdup(branch);
+	oidcpy(&p->pre[p->pre_nr].oid, oid);
+	p->pre_nr++;
+}
+
+static int stack_plan_write(struct repository *repo, const struct stack_plan *p)
+{
+	char *dir = stack_plan_dir(repo);
+	char *path = stack_plan_path(repo);
+	struct strbuf buf = STRBUF_INIT;
+	size_t i;
+	int ret = 0;
+
+	if (!is_directory(dir) && safe_create_dir_in_gitdir(repo, dir)) {
+		ret = error_errno(_("could not create %s"), dir);
+		goto out;
+	}
+	strbuf_addf(&buf, "op %s\n", p->op);
+	strbuf_addf(&buf, "trunk %s %s\n", p->trunk, oid_to_hex(&p->trunk_tip));
+	strbuf_addf(&buf, "reattach %s\n", p->reattach ? p->reattach : "-");
+	strbuf_addf(&buf, "cursor %d\n", p->cursor);
+	for (i = 0; i < p->pre_nr; i++)
+		strbuf_addf(&buf, "pre %s %s\n", p->pre[i].branch,
+			    oid_to_hex(&p->pre[i].oid));
+	for (i = 0; i < p->step_nr; i++) {
+		const struct stack_plan_step *s = &p->steps[i];
+		strbuf_addf(&buf, "step %s %s %s %s %d\n", s->branch,
+			    s->parent ? s->parent : "-",
+			    oid_to_hex(&s->old_base), oid_to_hex(&s->leaf_tip),
+			    s->done);
+	}
+	for (i = 0; i < p->fin_nr; i++)
+		strbuf_addf(&buf, "final-delete %s\n", p->fin_delete[i]);
+	write_file_buf(path, buf.buf, buf.len);
+out:
+	strbuf_release(&buf);
+	free(dir);
+	free(path);
+	return ret;
+}
+
+/* Parse "<branch> <parent> <oid> <oid> <int>" of a step line. */
+static int stack_plan_parse_step(struct stack_plan *p, char *line)
+{
+	struct string_list f = STRING_LIST_INIT_NODUP;
+	struct stack_plan_step *s;
+	int ret = 0;
+
+	string_list_split_in_place(&f, line, " ", -1);
+	if (f.nr != 5) {
+		ret = error(_("corrupt stack plan: bad step"));
+		goto out;
+	}
+	ALLOC_GROW(p->steps, p->step_nr + 1, p->step_alloc);
+	s = &p->steps[p->step_nr];
+	memset(s, 0, sizeof(*s));
+	s->branch = xstrdup(f.items[0].string);
+	s->parent = strcmp(f.items[1].string, "-")
+		? xstrdup(f.items[1].string) : NULL;
+	if (get_oid_hex(f.items[2].string, &s->old_base) ||
+	    get_oid_hex(f.items[3].string, &s->leaf_tip)) {
+		free(s->branch);
+		free(s->parent);
+		ret = error(_("corrupt stack plan: bad oid"));
+		goto out;
+	}
+	s->done = atoi(f.items[4].string);
+	p->step_nr++;
+out:
+	string_list_clear(&f, 0);
+	return ret;
+}
+
+static int stack_plan_read(struct repository *repo, struct stack_plan *p)
+{
+	char *path = stack_plan_path(repo);
+	struct strbuf buf = STRBUF_INIT;
+	char *cursor, *line;
+	int ret = 0;
+
+	stack_plan_init(p);
+	if (strbuf_read_file(&buf, path, 0) < 0) {
+		ret = -1;
+		goto out;
+	}
+
+	cursor = buf.buf;
+	while ((line = cursor) && *line) {
+		char *nl = strchr(line, '\n');
+		char *rest;
+		if (nl) {
+			*nl = '\0';
+			cursor = nl + 1;
+		} else {
+			cursor = line + strlen(line);
+		}
+		if (!*line)
+			continue;
+		if (skip_prefix(line, "op ", &rest)) {
+			free(p->op);
+			p->op = xstrdup(rest);
+		} else if (skip_prefix(line, "trunk ", &rest)) {
+			struct string_list tf = STRING_LIST_INIT_NODUP;
+			string_list_split_in_place(&tf, rest, " ", -1);
+			if (tf.nr != 2 ||
+			    get_oid_hex(tf.items[1].string, &p->trunk_tip)) {
+				string_list_clear(&tf, 0);
+				ret = error(_("corrupt stack plan: trunk"));
+				goto out;
+			}
+			free(p->trunk);
+			p->trunk = xstrdup(tf.items[0].string);
+			string_list_clear(&tf, 0);
+		} else if (skip_prefix(line, "reattach ", &rest)) {
+			free(p->reattach);
+			p->reattach = strcmp(rest, "-") ? xstrdup(rest) : NULL;
+		} else if (skip_prefix(line, "cursor ", &rest)) {
+			p->cursor = atoi(rest);
+		} else if (skip_prefix(line, "pre ", &rest)) {
+			struct string_list pf = STRING_LIST_INIT_NODUP;
+			struct object_id o;
+			string_list_split_in_place(&pf, rest, " ", -1);
+			if (pf.nr != 2 ||
+			    get_oid_hex(pf.items[1].string, &o)) {
+				string_list_clear(&pf, 0);
+				ret = error(_("corrupt stack plan: pre"));
+				goto out;
+			}
+			stack_plan_add_pre(p, pf.items[0].string, &o);
+			string_list_clear(&pf, 0);
+		} else if (skip_prefix(line, "step ", &rest)) {
+			if (stack_plan_parse_step(p, rest)) {
+				ret = -1;
+				goto out;
+			}
+		} else if (skip_prefix(line, "final-delete ", &rest)) {
+			ALLOC_GROW(p->fin_delete, p->fin_nr + 1, p->fin_alloc);
+			p->fin_delete[p->fin_nr++] = xstrdup(rest);
+		}
+	}
+	if (!p->op) {
+		ret = error(_("corrupt stack plan: missing op"));
+		goto out;
+	}
+out:
+	strbuf_release(&buf);
+	free(path);
+	if (ret && p->op)
+		stack_plan_clear(p);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Phase 3 — splice engine and stack rebase.                          */
 /* ------------------------------------------------------------------ */
+
+static int stack_delete_ref(struct repository *repo, const char *branch,
+			    const char *op);
 
 /* Refuse to run while a native git operation is mid-flight (C7). */
 static int stack_check_no_inflight(struct repository *repo)
@@ -602,6 +855,10 @@ static int stack_check_no_inflight(struct repository *repo)
 	struct wt_status_state state = { 0 };
 	int inflight = 0;
 	const char *kind = NULL;
+
+	if (stack_plan_exists(repo))
+		return error(_("a stack operation is in progress; run "
+			       "'git stack continue' or 'git stack abort'"));
 
 	wt_status_get_state(repo, &state, 0);
 	if (state.merge_in_progress) {
@@ -789,7 +1046,7 @@ static int stack_splice_one(struct repository *repo, const char *branch,
 			    struct commit *onto, const char *onto_name,
 			    const struct object_id *old_base,
 			    const struct object_id *leaf_tip,
-			    struct object_id *new_tip_out)
+			    struct object_id *new_tip_out, const char *op)
 {
 	const struct object_id *onto_oid = &onto->object.oid;
 	struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT;
@@ -805,7 +1062,7 @@ static int stack_splice_one(struct repository *repo, const char *branch,
 	}
 
 	strbuf_addf(&ref, "refs/heads/%s", branch);
-	strbuf_addf(&msg, "stack(rebase): %s", branch);
+	strbuf_addf(&msg, "stack(%s): %s", op, branch);
 
 	/*
 	 * Coincident branch (no commits of its own): there is nothing to
@@ -816,7 +1073,7 @@ static int stack_splice_one(struct repository *repo, const char *branch,
 	} else {
 		ret = stack_run_splice_sequencer(repo, onto, onto_name,
 						 old_base, leaf_tip,
-						 0, 0, NULL, "rebase");
+						 0, 0, NULL, op);
 		if (ret)
 			goto out;
 		if (refs_read_ref(get_main_ref_store(repo), "HEAD", &newtip)) {
@@ -877,71 +1134,220 @@ static void dfs_order_cb(const struct change_set *cs UNUSED, int idx, void *data
 }
 
 /*
+ * Fast in-core mergeability pre-check (C8, stage1 item 4): predict whether
+ * replaying <old_base>..<leaf_tip> onto <onto> applies cleanly, without
+ * touching the index or worktree. Returns 1 (clean), 0 (conflict), or <0
+ * (error). This is a hint only; correctness comes from the actual replay.
+ */
+static int stack_precheck_clean(struct repository *repo, struct commit *onto,
+				const struct object_id *old_base,
+				const struct object_id *leaf_tip)
+{
+	struct merge_options o;
+	struct merge_result res;
+	struct commit *base_c, *leaf_c;
+	struct tree *base_t, *side1_t, *side2_t;
+	int clean;
+
+	base_c = lookup_commit_reference(repo, old_base);
+	leaf_c = lookup_commit_reference(repo, leaf_tip);
+	if (!base_c || !leaf_c)
+		return -1;
+	base_t = repo_get_commit_tree(repo, base_c);
+	side1_t = repo_get_commit_tree(repo, onto);
+	side2_t = repo_get_commit_tree(repo, leaf_c);
+	if (!base_t || !side1_t || !side2_t)
+		return -1;
+
+	init_basic_merge_options(&o, repo);
+	o.mergeability_only = 1;
+	o.ancestor = "old-base";
+	o.branch1 = "parent";
+	o.branch2 = "branch";
+	memset(&res, 0, sizeof(res));
+	merge_incore_nonrecursive(&o, base_t, side1_t, side2_t, &res);
+	clean = res.clean;
+	merge_finalize(&o, &res);
+	return clean;
+}
+
+/*
+ * Resolve a step's "onto" commit: the trunk tip for a root step, otherwise the
+ * LIVE parent ref (a parent's per-branch transaction commits before its
+ * children are attempted, so by the time a child runs its parent already
+ * points at the rebuilt tip; the plan carries no computed new-tip).
+ */
+static int stack_step_onto(struct repository *repo, const struct stack_plan *p,
+			   const struct stack_plan_step *s,
+			   struct object_id *onto_oid, const char **onto_name)
+{
+	if (!s->parent) {
+		oidcpy(onto_oid, &p->trunk_tip);
+		*onto_name = p->trunk;
+		return 0;
+	}
+	if (stack_read_branch_tip(repo, s->parent, onto_oid))
+		return error(_("could not read parent '%s'"), s->parent);
+	*onto_name = s->parent;
+	return 0;
+}
+
+/*
+ * Walk the persisted plan from its cursor, splicing each remaining step in its
+ * own per-branch transaction (C7). On a replay conflict the plan is persisted
+ * with the cursor parked at the conflicted step and SPLICE_CONFLICT is
+ * returned, with native rebase state left in place for `git stack continue`.
+ * On completion the finalize deletes run, HEAD is reattached, and the plan is
+ * removed. Returns SPLICE_OK, SPLICE_CONFLICT, or <0 on error.
+ */
+static int stack_run_plan(struct repository *repo, struct stack_plan *p)
+{
+	const char *trace = getenv("GIT_STACK_TRACE_PRECHECK");
+	size_t i;
+
+	for (i = p->cursor; i < p->step_nr; i++) {
+		struct stack_plan_step *s = &p->steps[i];
+		struct object_id onto_oid, newtip;
+		const char *onto_name;
+		struct commit *onto;
+		int ret;
+
+		if (s->done)
+			continue;
+		if (stack_step_onto(repo, p, s, &onto_oid, &onto_name))
+			return -1;
+		onto = lookup_commit_reference(repo, &onto_oid);
+		if (!onto)
+			return error(_("could not parse parent commit of '%s'"),
+				     s->branch);
+
+		/*
+		 * Mergeability pre-check before each real replay (C8 item 4):
+		 * a fast in-core ORT merge predicts clean vs. conflicting.
+		 * It is a hint only — correctness comes from the actual
+		 * replay below — so it is skipped for trivial fast-paths (an
+		 * already-based or coincident branch never replays).
+		 */
+		if (!oideq(&s->old_base, &onto->object.oid) &&
+		    !oideq(&s->old_base, &s->leaf_tip)) {
+			int c = stack_precheck_clean(repo, onto, &s->old_base,
+						     &s->leaf_tip);
+			if (trace)
+				fprintf(stderr,
+					"stack: precheck '%s' onto '%s': %s\n",
+					s->branch, onto_name,
+					c > 0 ? "clean" :
+					c == 0 ? "conflict" : "error");
+		}
+
+		ret = stack_splice_one(repo, s->branch, onto, onto_name,
+				       &s->old_base, &s->leaf_tip, &newtip,
+				       p->op);
+		if (ret == SPLICE_CONFLICT) {
+			p->cursor = i;
+			if (stack_plan_write(repo, p))
+				return -1;
+			error(_("rebase of '%s' hit a conflict"), s->branch);
+			advise(_("resolve the conflict and run 'git stack "
+				 "continue', or 'git stack abort' to undo"));
+			return SPLICE_CONFLICT;
+		} else if (ret) {
+			return -1;
+		}
+		s->done = 1;
+		p->cursor = i + 1;
+		if (stack_plan_write(repo, p))
+			return -1;
+	}
+
+	/*
+	 * All splices landed. Reattach HEAD first (the finalize deletes may
+	 * target the branch HEAD was on, e.g. fold's folded child), then run
+	 * the finalize deletes, then drop the plan.
+	 */
+	if (p->reattach && stack_switch_worktree(repo, p->reattach))
+		return -1;
+	for (i = 0; i < p->fin_nr; i++) {
+		if (stack_delete_ref(repo, p->fin_delete[i], p->op))
+			return -1;
+	}
+	stack_plan_remove(repo);
+	return SPLICE_OK;
+}
+
+/* Options controlling a plan-backed splice run. */
+struct splice_opts {
+	const char *op;			/* reflog/op label; default "rebase" */
+	const char *reattach;		/* branch to reattach HEAD, or NULL */
+	const struct stack_pre_image *pre;	/* extra abort pre-images */
+	size_t pre_nr;
+	const char **fin_delete;	/* branches to delete after all steps */
+	size_t fin_nr;
+};
+
+/*
  * Splice every in-scope member of an already-built change-set onto its rebuilt
  * parent, in DFS order (parents before children). cs.members[].tip and
  * .branch_point must hold the pre-operation values so each splice replays the
- * member's own commits onto the live parent ref. On success HEAD is reattached
- * to reattach_branch. Returns 0, or <0 on error/conflict.
+ * member's own commits onto the live parent ref. A durable plan is written
+ * before any ref moves so a conflict can pause and resume (C8). On success
+ * HEAD is reattached to opts->reattach. Returns SPLICE_OK, SPLICE_CONFLICT, or
+ * <0 on error.
  */
 static int stack_splice_members(struct repository *repo, struct change_set *cs,
 				const char *in_scope,
-				const char *reattach_branch)
+				const struct splice_opts *opts)
 {
 	int *order = xcalloc(cs->nr, sizeof(*order));
-	struct object_id *cur_tip = xcalloc(cs->nr, sizeof(*cur_tip));
 	struct dfs_order_ctx octx = { .order = order, .nr = 0 };
-	int ret = 0;
+	struct stack_plan plan;
 	size_t i;
+	int ret;
+
+	stack_plan_init(&plan);
+	plan.op = xstrdup(opts->op ? opts->op : "rebase");
+	plan.trunk = xstrdup(cs->trunk);
+	oidcpy(&plan.trunk_tip, &cs->trunk_tip);
+	plan.reattach = opts->reattach ? xstrdup(opts->reattach) : NULL;
+	plan.cursor = 0;
+
+	for (i = 0; i < opts->pre_nr; i++)
+		stack_plan_add_pre(&plan, opts->pre[i].branch,
+				   &opts->pre[i].oid);
+	for (i = 0; i < opts->fin_nr; i++) {
+		ALLOC_GROW(plan.fin_delete, plan.fin_nr + 1, plan.fin_alloc);
+		plan.fin_delete[plan.fin_nr++] = xstrdup(opts->fin_delete[i]);
+	}
 
 	stack_dfs(cs, dfs_order_cb, &octx);
-	for (i = 0; i < cs->nr; i++)
-		oidcpy(&cur_tip[i], &cs->members[i].tip);
-
 	for (i = 0; i < octx.nr; i++) {
 		int m = order[i];
 		struct stack_member *mem = &cs->members[m];
-		const struct object_id *onto_oid;
-		const char *onto_name;
-		struct commit *onto;
-		struct object_id newtip;
+		struct stack_plan_step *s;
 
 		if (!in_scope[m])
 			continue;
-
-		if (mem->parent == STACK_PARENT_TRUNK) {
-			onto_oid = &cs->trunk_tip;
-			onto_name = cs->trunk;
-		} else {
-			onto_oid = &cur_tip[mem->parent];
-			onto_name = cs->members[mem->parent].name;
-		}
-		onto = lookup_commit_reference(repo, onto_oid);
-		if (!onto) {
-			ret = error(_("could not parse parent commit of '%s'"),
-				    mem->name);
-			goto done;
-		}
-
-		ret = stack_splice_one(repo, mem->name, onto, onto_name,
-				       &mem->branch_point, &mem->tip, &newtip);
-		if (ret == SPLICE_CONFLICT) {
-			error(_("rebase of '%s' hit a conflict; resume support "
-				"arrives with 'git stack continue'"), mem->name);
-			ret = -1;
-			goto done;
-		} else if (ret) {
-			ret = -1;
-			goto done;
-		}
-		oidcpy(&cur_tip[m], &newtip);
+		stack_plan_add_pre(&plan, mem->name, &mem->tip);
+		ALLOC_GROW(plan.steps, plan.step_nr + 1, plan.step_alloc);
+		s = &plan.steps[plan.step_nr++];
+		memset(s, 0, sizeof(*s));
+		s->branch = xstrdup(mem->name);
+		s->parent = (mem->parent == STACK_PARENT_TRUNK)
+			? NULL : xstrdup(cs->members[mem->parent].name);
+		oidcpy(&s->old_base, &mem->branch_point);
+		oidcpy(&s->leaf_tip, &mem->tip);
+		s->done = 0;
 	}
 
-	if (reattach_branch)
-		ret = stack_switch_worktree(repo, reattach_branch);
+	if (stack_plan_write(repo, &plan)) {
+		ret = -1;
+		goto done;
+	}
+	ret = stack_run_plan(repo, &plan);
 
 done:
 	free(order);
-	free(cur_tip);
+	stack_plan_clear(&plan);
 	return ret;
 }
 
@@ -977,14 +1383,12 @@ static int stack_rebase(int argc, const char **argv, const char *prefix,
 	if (argc > 2)
 		usage_with_options(usage, opts);
 
+	if (stack_check_no_inflight(repo))
+		return -1;
+
 	branch = stack_entry_branch(repo, branch_arg);
 	if (!branch)
 		return error(_("HEAD is detached; check out a branch first"));
-
-	if (stack_check_no_inflight(repo)) {
-		ret = -1;
-		goto out_branch;
-	}
 
 	if (stack_build(repo, branch, trunk_arg, &cs)) {
 		ret = -1;
@@ -1010,7 +1414,10 @@ static int stack_rebase(int argc, const char **argv, const char *prefix,
 		scope_mark_leg(&cs, idx, in_scope);
 	}
 
-	ret = stack_splice_members(repo, &cs, in_scope, branch);
+	{
+		struct splice_opts so = { .op = "rebase", .reattach = branch };
+		ret = stack_splice_members(repo, &cs, in_scope, &so);
+	}
 
 	change_set_clear(&cs);
 out_branch:
@@ -1490,7 +1897,13 @@ static int stack_modify(int argc, const char **argv, const char *prefix,
 	/* Re-splice descendants onto the rebuilt tip. */
 	oidcpy(&cs.members[idx].tip, &new_commit);
 	scope = stack_descendants_scope(&cs, idx);
-	ret = stack_splice_members(repo, &cs, scope, branch);
+	{
+		struct stack_pre_image pre = { .branch = (char *)branch };
+		struct splice_opts so = { .op = "modify", .reattach = branch,
+					  .pre = &pre, .pre_nr = 1 };
+		oidcpy(&pre.oid, &head_oid);
+		ret = stack_splice_members(repo, &cs, scope, &so);
+	}
 
 out:
 	if (cs_ok)
@@ -1567,19 +1980,29 @@ static int stack_squash(int argc, const char **argv, const char *prefix,
 		goto out;
 	}
 
-	if (stack_update_branch(repo, branch, &new_commit, &cs.members[idx].tip,
-				"squash")) {
-		ret = -1;
-		goto out;
-	}
-	if (stack_switch_worktree(repo, branch)) {
-		ret = -1;
-		goto out;
-	}
+	{
+		struct stack_pre_image pre = { .branch = (char *)branch };
+		oidcpy(&pre.oid, &cs.members[idx].tip);
 
-	oidcpy(&cs.members[idx].tip, &new_commit);
-	scope = stack_descendants_scope(&cs, idx);
-	ret = stack_splice_members(repo, &cs, scope, branch);
+		if (stack_update_branch(repo, branch, &new_commit,
+					&cs.members[idx].tip, "squash")) {
+			ret = -1;
+			goto out;
+		}
+		if (stack_switch_worktree(repo, branch)) {
+			ret = -1;
+			goto out;
+		}
+
+		oidcpy(&cs.members[idx].tip, &new_commit);
+		scope = stack_descendants_scope(&cs, idx);
+		{
+			struct splice_opts so = { .op = "squash",
+						  .reattach = branch,
+						  .pre = &pre, .pre_nr = 1 };
+			ret = stack_splice_members(repo, &cs, scope, &so);
+		}
+	}
 
 out:
 	if (cs_ok)
@@ -1647,22 +2070,42 @@ static int stack_fold(int argc, const char **argv, const char *prefix,
 	 * while HEAD still names the branch we are mutating corrupts the
 	 * cache-tree.
 	 */
-	if (stack_update_branch(repo, parent, &cs.members[idx].tip,
-				&cs.members[pidx].tip, "fold")) {
-		ret = -1;
-		goto out;
-	}
+	{
+		struct stack_pre_image pre[2];
+		const char *fin[1];
+		struct splice_opts so = { .op = "fold", .reattach = parent,
+					  .pre = pre, .pre_nr = 1 };
 
-	/* Children of the folded branch re-splice onto the parent's new tip. */
-	oidcpy(&cs.members[pidx].tip, &cs.members[idx].tip);
-	scope = stack_descendants_scope(&cs, idx);
-	if (stack_splice_members(repo, &cs, scope, parent)) {
-		ret = -1;
-		goto out;
-	}
+		/* Pre-images for abort: parent (about to move) and child. */
+		pre[0].branch = parent;
+		oidcpy(&pre[0].oid, &cs.members[pidx].tip);
+		pre[1].branch = branch;
+		oidcpy(&pre[1].oid, &cs.members[idx].tip);
+		so.pre_nr = 2;
 
-	if (!keep)
-		ret = stack_delete_ref(repo, branch, "fold");
+		/*
+		 * The folded child is deleted only after every splice lands
+		 * (the plan's finalize step), so a conflict pause keeps the
+		 * child ref until `git stack continue` finishes — and `abort`
+		 * restores the parent and leaves the child in place.
+		 */
+		if (!keep) {
+			fin[0] = branch;
+			so.fin_delete = fin;
+			so.fin_nr = 1;
+		}
+
+		if (stack_update_branch(repo, parent, &cs.members[idx].tip,
+					&cs.members[pidx].tip, "fold")) {
+			ret = -1;
+			goto out;
+		}
+
+		/* Children of the folded branch re-splice onto the new tip. */
+		oidcpy(&cs.members[pidx].tip, &cs.members[idx].tip);
+		scope = stack_descendants_scope(&cs, idx);
+		ret = stack_splice_members(repo, &cs, scope, &so);
+	}
 
 out:
 	if (cs_ok)
@@ -1760,7 +2203,10 @@ static int stack_move(int argc, const char **argv, const char *prefix,
 	else
 		scope_mark_subtree(&cs, idx, scope);
 
-	ret = stack_splice_members(repo, &cs, scope, entry);
+	{
+		struct splice_opts so = { .op = "move", .reattach = entry };
+		ret = stack_splice_members(repo, &cs, scope, &so);
+	}
 
 out:
 	if (cs_ok)
@@ -2285,9 +2731,13 @@ static int stack_split_by_file(struct repository *repo, const char *branch,
 		scope = xcalloc(cs.nr, sizeof(*scope));
 		scope_mark_subtree(&cs, newidx, scope);
 		scope[newidx] = 0;
-		if (stack_splice_members(repo, &cs, scope, branch)) {
-			ret = -1;
-			goto out;
+		{
+			struct splice_opts so = { .op = "split",
+						  .reattach = branch };
+			if (stack_splice_members(repo, &cs, scope, &so)) {
+				ret = -1;
+				goto out;
+			}
 		}
 	}
 
@@ -2456,7 +2906,10 @@ static int stack_reorder(int argc, const char **argv, const char *prefix,
 	scope = xcalloc(cs.nr, sizeof(*scope));
 	for (i = 0; i < k; i++)
 		scope[order[i]] = 1;
-	ret = stack_splice_members(repo, &cs, scope, entry);
+	{
+		struct splice_opts so = { .op = "reorder", .reattach = entry };
+		ret = stack_splice_members(repo, &cs, scope, &so);
+	}
 
 out:
 	if (cs_ok)
@@ -2784,7 +3237,23 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 				       &running_head, 1 /* autosquash */,
 				       1 /* update_refs */, head_ref.buf,
 				       "absorb")) {
-		ret = error(_("absorb sequencer run failed"));
+		/*
+		 * absorb's autosquash is a single non-resumable run; on a
+		 * conflict restore the branch and clear native state rather
+		 * than leaving an orphaned rebase in progress.
+		 */
+		char *merge_dir = repo_git_path(repo, "rebase-merge");
+		struct strbuf rm = STRBUF_INIT;
+		refs_update_ref(get_main_ref_store(repo), "stack(absorb): abort",
+				head_ref.buf, &branch_tip, &running_head, 0,
+				UPDATE_REFS_MSG_ON_ERR);
+		strbuf_addstr(&rm, merge_dir);
+		remove_dir_recursively(&rm, 0);
+		strbuf_release(&rm);
+		free(merge_dir);
+		remove_branch_state(repo, 0);
+		ret = error(_("absorb hit a conflict; resolve manually or "
+			      "simplify the staged change"));
 		goto out;
 	}
 
@@ -2800,7 +3269,10 @@ static int stack_absorb(int argc, const char **argv, const char *prefix,
 	}
 	oidcpy(&cs.members[idx].tip, &new_tip);
 	scope = stack_descendants_scope(&cs, idx);
-	ret = stack_splice_members(repo, &cs, scope, branch);
+	{
+		struct splice_opts so = { .op = "absorb", .reattach = branch };
+		ret = stack_splice_members(repo, &cs, scope, &so);
+	}
 
 out:
 	if (cs_ok)
@@ -2824,25 +3296,309 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
-/* Stubs for commands implemented in later phases.                    */
+/* Phase 6 — recovery: continue, abort, undo (native state + reflog).  */
 /* ------------------------------------------------------------------ */
 
-static int stack_pending(const char *name)
+/* True iff git's native rebase state is present. */
+static int stack_native_rebase_active(struct repository *repo)
 {
-	return error(_("git stack %s: reimplementation pending"), name);
+	char *dir = repo_git_path(repo, "rebase-merge");
+	int active = is_directory(dir);
+	free(dir);
+	return active;
 }
 
-#define STACK_STUB(fn, label)                                              \
-	static int fn(int argc UNUSED, const char **argv UNUSED,           \
-		      const char *prefix UNUSED,                           \
-		      struct repository *repo UNUSED)                      \
-	{                                                                  \
-		return stack_pending(label);                               \
+/*
+ * Resume a paused stack operation. Finish the conflicted step's native
+ * cherry-pick (sequencer_continue), commit that branch's per-branch ref
+ * transaction (C7), then resume walking the plan from the cursor.
+ */
+static int stack_continue(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack continue"), NULL };
+	struct stack_plan plan;
+	struct stack_plan_step *s;
+	struct replay_opts replay = REPLAY_OPTS_INIT;
+	struct object_id newtip;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	if (stack_plan_read(repo, &plan))
+		return error(_("no stack operation is in progress"));
+
+	if (stack_native_rebase_active(repo)) {
+		replay.action = REPLAY_INTERACTIVE_REBASE;
+		sequencer_init_config(&replay);
+		ret = sequencer_continue(repo, &replay);
+		replay_opts_release(&replay);
+		if (ret) {
+			/* Conflicts remain (or a hard error); leave state. */
+			error(_("could not continue: resolve the conflict, "
+				"'git add' the result, then run "
+				"'git stack continue'"));
+			ret = -1;
+			goto out;
+		}
+		/* The conflicted step finished: commit its per-branch tx. */
+		if (plan.cursor < 0 || (size_t)plan.cursor >= plan.step_nr) {
+			ret = error(_("corrupt stack plan: cursor out of range"));
+			goto out;
+		}
+		s = &plan.steps[plan.cursor];
+		if (refs_read_ref(get_main_ref_store(repo), "HEAD", &newtip)) {
+			ret = error(_("could not read rebuilt HEAD"));
+			goto out;
+		}
+		if (stack_update_branch(repo, s->branch, &newtip, &s->leaf_tip,
+					plan.op)) {
+			ret = -1;
+			goto out;
+		}
+		s->done = 1;
+		plan.cursor++;
+		if (stack_plan_write(repo, &plan)) {
+			ret = -1;
+			goto out;
+		}
+	} else if (plan.cursor < (int)plan.step_nr) {
+		/* No native rebase but unfinished steps: nothing to resolve. */
+		error(_("no paused replay to continue"));
+		ret = -1;
+		goto out;
 	}
 
-STACK_STUB(stack_continue, "continue")
-STACK_STUB(stack_abort, "abort")
-STACK_STUB(stack_undo, "undo")
+	ret = stack_run_plan(repo, &plan);
+	if (ret == SPLICE_CONFLICT)
+		ret = 1;
+out:
+	stack_plan_clear(&plan);
+	return ret;
+}
+
+/*
+ * Abort a paused stack operation: roll back the in-progress native step,
+ * restore every branch the plan recorded to its pre-operation value, reattach
+ * HEAD, and delete the plan.
+ */
+static int stack_abort(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack abort"), NULL };
+	struct stack_plan plan;
+	struct strbuf err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	struct object_id reattach_oid;
+	int ret = 0;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	if (stack_plan_read(repo, &plan))
+		return error(_("no stack operation is in progress"));
+
+	/* Clear native rebase state if a step is paused mid-replay. */
+	if (stack_native_rebase_active(repo)) {
+		char *dir = repo_git_path(repo, "rebase-merge");
+		struct strbuf rm = STRBUF_INIT;
+		strbuf_addstr(&rm, dir);
+		remove_dir_recursively(&rm, 0);
+		strbuf_release(&rm);
+		free(dir);
+		remove_branch_state(repo, 0);
+	}
+
+	/* Restore every recorded branch to its pre-operation tip. */
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	for (i = 0; i < plan.pre_nr; i++) {
+		struct strbuf ref = STRBUF_INIT, msg = STRBUF_INIT;
+		strbuf_addf(&ref, "refs/heads/%s", plan.pre[i].branch);
+		strbuf_addf(&msg, "stack(%s): abort", plan.op);
+		if (ref_transaction_update(tx, ref.buf, &plan.pre[i].oid, NULL,
+					   NULL, NULL, 0, msg.buf, &err)) {
+			strbuf_release(&ref);
+			strbuf_release(&msg);
+			ret = error("%s", err.buf);
+			goto out;
+		}
+		strbuf_release(&ref);
+		strbuf_release(&msg);
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	/* Reattach HEAD to the entry branch with a hard reset (clears the
+	 * conflicted index/worktree). */
+	if (plan.reattach) {
+		struct strbuf full = STRBUF_INIT;
+		struct reset_head_opts ropts = { 0 };
+		strbuf_addf(&full, "refs/heads/%s", plan.reattach);
+		if (refs_read_ref(get_main_ref_store(repo), full.buf,
+				  &reattach_oid)) {
+			strbuf_release(&full);
+			ret = error(_("could not read '%s'"), full.buf);
+			goto out;
+		}
+		ropts.branch = full.buf;
+		ropts.oid = &reattach_oid;
+		ropts.flags = RESET_HEAD_HARD;
+		ropts.default_reflog_action = (char *)"stack(abort)";
+		ret = reset_head(repo, &ropts);
+		strbuf_release(&full);
+		if (ret)
+			goto out;
+	}
+
+	stack_plan_remove(repo);
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&err);
+	stack_plan_clear(&plan);
+	return ret;
+}
+
+/* Newest stack-tagged reflog entry of a branch, for `undo`. */
+struct last_stack_reflog {
+	int found;
+	struct object_id old;
+	timestamp_t ts;
+};
+
+static int last_stack_reflog_cb(const char *refname UNUSED,
+				struct object_id *old_oid,
+				struct object_id *new_oid UNUSED,
+				const char *committer UNUSED,
+				timestamp_t timestamp, int tz UNUSED,
+				const char *msg, void *cb_data)
+{
+	struct last_stack_reflog *ctx = cb_data;
+	if (!starts_with(msg, "stack("))
+		return 1; /* newest entry is not ours; stop, leave found=0 */
+	ctx->found = 1;
+	oidcpy(&ctx->old, old_oid);
+	ctx->ts = timestamp;
+	return 1; /* newest first; one entry is enough */
+}
+
+struct undo_ctx {
+	struct repository *repo;
+	struct last_stack_reflog *hits; /* parallel to names */
+	char **names;
+	size_t nr, alloc;
+	timestamp_t max_ts;
+};
+
+static int undo_scan_cb(const struct reference *ref, void *cb_data)
+{
+	struct undo_ctx *ctx = cb_data;
+	struct last_stack_reflog hit = { 0 };
+	struct strbuf full = STRBUF_INIT;
+
+	strbuf_addf(&full, "refs/heads/%s", ref->name);
+	refs_for_each_reflog_ent_reverse(get_main_ref_store(ctx->repo),
+					 full.buf, last_stack_reflog_cb, &hit);
+	strbuf_release(&full);
+	if (!hit.found)
+		return 0;
+	ALLOC_GROW(ctx->names, ctx->nr + 1, ctx->alloc);
+	ctx->hits = xrealloc(ctx->hits, ctx->alloc * sizeof(*ctx->hits));
+	ctx->names[ctx->nr] = xstrdup(ref->name);
+	ctx->hits[ctx->nr] = hit;
+	ctx->nr++;
+	if (hit.ts > ctx->max_ts)
+		ctx->max_ts = hit.ts;
+	return 0;
+}
+
+/*
+ * Rewind the branches touched by the last stack operation using the ordinary
+ * refs/heads reflog (C8). No plan is required, so this works even after a
+ * clean operation removed its plan, and on a detached HEAD. The "last
+ * operation" is the set of branches whose newest reflog entry is a stack entry
+ * within one second of the most recent such entry (one invocation's per-branch
+ * commits land in a tight loop).
+ */
+static int stack_undo(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack undo"), NULL };
+	struct undo_ctx ctx = { .repo = repo };
+	struct strbuf err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	int ret = 0, rewound = 0;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	refs_for_each_branch_ref(get_main_ref_store(repo), undo_scan_cb, &ctx);
+	if (!ctx.nr) {
+		ret = error(_("no stack operation to undo"));
+		goto out;
+	}
+
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	for (i = 0; i < ctx.nr; i++) {
+		struct strbuf ref = STRBUF_INIT;
+		struct object_id cur;
+		/* Only the most recent operation (1s window). */
+		if (ctx.hits[i].ts + 1 < ctx.max_ts)
+			continue;
+		strbuf_addf(&ref, "refs/heads/%s", ctx.names[i]);
+		if (refs_read_ref(get_main_ref_store(repo), ref.buf, &cur)) {
+			strbuf_release(&ref);
+			continue;
+		}
+		/* Already at the pre-op value: nothing to rewind. */
+		if (oideq(&cur, &ctx.hits[i].old)) {
+			strbuf_release(&ref);
+			continue;
+		}
+		if (ref_transaction_update(tx, ref.buf, &ctx.hits[i].old, &cur,
+					   NULL, NULL, 0, "stack(undo)", &err)) {
+			strbuf_release(&ref);
+			ret = error("%s", err.buf);
+			goto out;
+		}
+		strbuf_release(&ref);
+		rewound++;
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	if (!rewound)
+		error(_("nothing to undo"));
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	strbuf_release(&err);
+	for (i = 0; i < ctx.nr; i++)
+		free(ctx.names[i]);
+	free(ctx.names);
+	free(ctx.hits);
+	return ret;
+}
 
 int cmd_stack(int argc,
 	      const char **argv,
