@@ -8,6 +8,8 @@
 #include "read-cache-ll.h"
 #include "commit.h"
 #include "config.h"
+#include "diff.h"
+#include "diffcore.h"
 #include "dir.h"
 #include "gettext.h"
 #include "hash.h"
@@ -15,13 +17,19 @@
 #include "object-name.h"
 #include "parse-options.h"
 #include "path.h"
+#include "pathspec.h"
+#include "read-cache.h"
 #include "refs.h"
 #include "repository.h"
 #include "reset.h"
+#include "revision.h"
 #include "sequencer.h"
 #include "strbuf.h"
 #include "string-list.h"
+#include "strmap.h"
 #include "strvec.h"
+#include "tree.h"
+#include "tree-walk.h"
 #include "wt-status.h"
 
 /*
@@ -661,7 +669,10 @@ static int stack_run_splice_sequencer(struct repository *repo,
 				      struct commit *onto,
 				      const char *onto_name,
 				      const struct object_id *base,
-				      const struct object_id *leaf)
+				      const struct object_id *leaf,
+				      int autosquash, int update_refs,
+				      const char *head_name,
+				      const char *op)
 {
 	struct replay_opts replay = REPLAY_OPTS_INIT;
 	struct todo_list todo_list = TODO_LIST_INIT;
@@ -679,7 +690,7 @@ static int stack_run_splice_sequencer(struct repository *repo,
 	replay.quiet = 1;
 	sequencer_init_config(&replay);
 	FREE_AND_NULL(replay.reflog_action);
-	replay.reflog_action = xstrdup("stack(rebase)");
+	replay.reflog_action = xstrfmt("stack(%s)", op);
 
 	revisions = xstrfmt("%s..%s", oid_to_hex(base), oid_to_hex(leaf));
 	shortrev = xstrdup(revisions);
@@ -698,15 +709,25 @@ static int stack_run_splice_sequencer(struct repository *repo,
 	strbuf_release(&path);
 
 	/*
-	 * head_name is deliberately NULL: the caller is the sole authority
-	 * for advancing refs/heads/<branch>; HEAD is left detached at the
-	 * rebuilt tip and the caller commits the per-branch ref move (C7).
+	 * For the per-branch splice (head_name == NULL) the caller is the sole
+	 * authority for advancing refs/heads/<branch>; HEAD is left detached at
+	 * the rebuilt tip and the caller commits the per-branch ref move (C7).
+	 * absorb passes a head_name so the sequencer updates the current branch
+	 * itself (the current branch is excluded from --update-refs) while
+	 * update_refs moves the leg's ancestor branches.
 	 */
-	if (write_basic_state(&replay, NULL, onto, leaf)) {
+	if (write_basic_state(&replay, head_name, onto, leaf)) {
 		ret = error(_("could not write rebase state"));
 		goto out;
 	}
 
+	/*
+	 * Object flags (SEEN/UNINTERESTING) persist on in-memory commits
+	 * across revision walks in this process. A previous splice in the
+	 * same command would otherwise mask commits this walk needs, making
+	 * sequencer_make_script emit an empty todo and silently drop picks.
+	 */
+	clear_object_flags(repo, ALL_REV_FLAGS);
 	strvec_pushl(&script_args, "", revisions, NULL);
 	if (sequencer_make_script(repo, &todo_list.buf, &script_args, flags)) {
 		ret = error(_("could not generate todo list"));
@@ -727,7 +748,7 @@ static int stack_run_splice_sequencer(struct repository *repo,
 		sequencer_owns_dir = 1;
 		ret = complete_action(repo, &replay, flags, shortrev, onto_name,
 				      onto, leaf, &commands,
-				      0 /* autosquash */, 0 /* update_refs */,
+				      autosquash, update_refs,
 				      &todo_list);
 		if (saved_seq_copy) {
 			setenv("GIT_SEQUENCE_EDITOR", saved_seq_copy, 1);
@@ -794,7 +815,8 @@ static int stack_splice_one(struct repository *repo, const char *branch,
 		oidcpy(&newtip, onto_oid);
 	} else {
 		ret = stack_run_splice_sequencer(repo, onto, onto_name,
-						 old_base, leaf_tip);
+						 old_base, leaf_tip,
+						 0, 0, NULL, "rebase");
 		if (ret)
 			goto out;
 		if (refs_read_ref(get_main_ref_store(repo), "HEAD", &newtip)) {
@@ -1862,6 +1884,946 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 5 — decomposition: split, reorder, absorb.                   */
+/* ------------------------------------------------------------------ */
+
+/* Hard-reset HEAD's worktree to the current tip of <branch>. */
+static int stack_hard_reset(struct repository *repo, const char *branch)
+{
+	struct strbuf full = STRBUF_INIT;
+	struct reset_head_opts opts = { 0 };
+	struct object_id oid;
+	int ret;
+
+	strbuf_addf(&full, "refs/heads/%s", branch);
+	if (refs_read_ref(get_main_ref_store(repo), full.buf, &oid)) {
+		strbuf_release(&full);
+		return error(_("could not read '%s'"), full.buf);
+	}
+	opts.branch = full.buf;
+	opts.oid = &oid;
+	opts.flags = RESET_HEAD_HARD | RESET_HEAD_RUN_POST_CHECKOUT_HOOK;
+	opts.default_reflog_action = (char *)"stack(split)";
+	ret = reset_head(repo, &opts);
+	strbuf_release(&full);
+	return ret;
+}
+
+/* Collect <base>..<tip> oldest-first into *out (caller frees). */
+static int stack_collect_range(struct repository *repo,
+			       const struct object_id *base,
+			       const struct object_id *tip,
+			       struct object_id **out, int *nr)
+{
+	struct rev_info revs;
+	struct commit *c;
+	struct object_id tcopy = *tip, bcopy = *base;
+	struct object_id *arr = NULL;
+	int n = 0, alloc = 0;
+
+	repo_init_revisions(repo, &revs, NULL);
+	revs.reverse = 1;
+	revs.topo_order = 1;
+	revs.limited = 1;
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	add_pending_oid(&revs, NULL, &tcopy, 0);
+	add_pending_oid(&revs, NULL, &bcopy, UNINTERESTING);
+	if (prepare_revision_walk(&revs)) {
+		release_revisions(&revs);
+		return -1;
+	}
+	while ((c = get_revision(&revs))) {
+		ALLOC_GROW(arr, n + 1, alloc);
+		oidcpy(&arr[n++], &c->object.oid);
+	}
+	release_revisions(&revs);
+	*out = arr;
+	*nr = n;
+	return 0;
+}
+
+/* Overlay a tree into an index, recursively (used by split/absorb). */
+struct read_tree_idx_ctx {
+	struct index_state *index;
+};
+
+static int read_tree_idx_cb(const struct object_id *oid, struct strbuf *base,
+			    const char *path, unsigned int mode, void *data)
+{
+	struct read_tree_idx_ctx *c = data;
+	struct cache_entry *ce;
+	size_t saved_len;
+
+	if (S_ISDIR(mode))
+		return READ_TREE_RECURSIVE;
+	saved_len = base->len;
+	strbuf_addstr(base, path);
+	ce = make_cache_entry(c->index, mode, oid, base->buf, 0, 0);
+	if (ce)
+		add_index_entry(c->index, ce,
+				ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
+	strbuf_setlen(base, saved_len);
+	return 0;
+}
+
+static int stack_read_tree_into_index(struct repository *repo,
+				      const struct object_id *tree_oid,
+				      struct index_state *out)
+{
+	struct tree *tree;
+	struct strbuf base = STRBUF_INIT;
+	struct read_tree_idx_ctx ctx = { .index = out };
+	struct pathspec empty_ps;
+	int ret;
+
+	tree = repo_parse_tree_indirect(repo, tree_oid);
+	if (!tree)
+		return error(_("could not parse tree %s"), oid_to_hex(tree_oid));
+	memset(&empty_ps, 0, sizeof(empty_ps));
+	empty_ps.recursive = 1;
+	empty_ps.has_wildcard = 1;
+	empty_ps.max_depth = -1;
+	ret = read_tree_at(repo, tree, &base, 0, &empty_ps,
+			   read_tree_idx_cb, &ctx);
+	strbuf_release(&base);
+	return ret;
+}
+
+/*
+ * split --by-commit: the current branch keeps its bottom commits; each new
+ * name takes one commit off the top, forming a chain. Children of the split
+ * branch re-root onto the new top automatically by topology (the old tip
+ * becomes the last new branch's tip), so no reparenting is written.
+ */
+static int stack_split_by_commit(struct repository *repo, const char *branch,
+				 const char **names, int nnames)
+{
+	struct change_set cs;
+	struct object_id *commits = NULL;
+	struct strbuf head_ref = STRBUF_INIT, msg = STRBUF_INIT, err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	int ncommits = 0, ret = 0, idx, i, cs_ok = 0;
+
+	if (stack_build(repo, branch, NULL, &cs))
+		return -1;
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	if (stack_collect_range(repo, &cs.members[idx].branch_point,
+				&cs.members[idx].tip, &commits, &ncommits)) {
+		ret = error(_("could not walk '%s' commits"), branch);
+		goto out;
+	}
+	if (ncommits < nnames + 1) {
+		ret = error(_("not enough commits on '%s' to split into %d "
+			      "branches (have %d, need at least %d)"),
+			    branch, nnames, ncommits, nnames + 1);
+		goto out;
+	}
+
+	for (i = 0; i < nnames; i++) {
+		int j;
+		if (stack_validate_new_name(names[i])) {
+			ret = -1;
+			goto out;
+		}
+		if (stack_branch_exists(repo, names[i])) {
+			ret = error(_("branch '%s' already exists"), names[i]);
+			goto out;
+		}
+		for (j = 0; j < i; j++)
+			if (!strcmp(names[i], names[j])) {
+				ret = error(_("branch '%s' named twice"),
+					    names[i]);
+				goto out;
+			}
+	}
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&msg, "stack(split): %s", branch);
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	/* Rewind the current branch to the last commit it keeps. */
+	if (ref_transaction_update(tx, head_ref.buf,
+				   &commits[ncommits - nnames - 1],
+				   &cs.members[idx].tip, NULL, NULL, 0,
+				   msg.buf, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+	/* Create each new branch at its commit. */
+	for (i = 0; i < nnames; i++) {
+		struct strbuf bref = STRBUF_INIT, bmsg = STRBUF_INIT;
+		int rc;
+		strbuf_addf(&bref, "refs/heads/%s", names[i]);
+		strbuf_addf(&bmsg, "stack(split): %s", names[i]);
+		rc = ref_transaction_update(tx, bref.buf,
+					    &commits[ncommits - nnames + i],
+					    null_oid(the_hash_algo), NULL,
+					    NULL, 0, bmsg.buf, &err);
+		strbuf_release(&bref);
+		strbuf_release(&bmsg);
+		if (rc) {
+			ret = error("%s", err.buf);
+			goto out;
+		}
+	}
+	if (ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	/* Hard reset: the dropped commits' files must leave the worktree. */
+	ret = stack_hard_reset(repo, branch);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(commits);
+	strbuf_release(&head_ref);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
+
+/*
+ * split --by-file: peel the pathspec-matching changes out of the current
+ * branch's tip commit into a new branch stacked on top. Two fresh commits are
+ * created (C1 = tip without the pathspec changes; C2 = full tip tree on top of
+ * C1), so any existing descendants must be re-spliced onto the new branch.
+ */
+static int stack_split_by_file(struct repository *repo, const char *branch,
+			       const char *pathspec_str, const char *new_name)
+{
+	struct change_set cs;
+	struct index_state idx = { 0 };
+	struct pathspec pathspec;
+	const char *pathspec_argv[2];
+	struct commit *tip_commit, *parent_commit;
+	struct object_id parent_tree_oid, new_t1, c1_oid, c2_oid;
+	struct commit_list *p1 = NULL, *p2 = NULL;
+	struct strbuf head_ref = STRBUF_INIT, new_ref = STRBUF_INIT;
+	struct strbuf msg = STRBUF_INIT, err = STRBUF_INIT;
+	struct ref_transaction *tx = NULL;
+	char *tip_msg = NULL;
+	int *child_idx = NULL, nchildren = 0;
+	char *scope = NULL;
+	int ret = 0, cur = -1, cs_ok = 0, matched = 0, i, newidx;
+
+	memset(&pathspec, 0, sizeof(pathspec));
+	index_state_init(&idx, repo);
+
+	if (stack_validate_new_name(new_name))
+		return -1;
+	if (stack_branch_exists(repo, new_name))
+		return error(_("branch '%s' already exists"), new_name);
+
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	cur = change_set_index(&cs, branch);
+	if (cur < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+
+	tip_commit = lookup_commit_reference(repo, &cs.members[cur].tip);
+	if (!tip_commit || repo_parse_commit(repo, tip_commit) ||
+	    !tip_commit->parents) {
+		ret = error(_("'%s' has no parent commit to split against"),
+			    branch);
+		goto out;
+	}
+	parent_commit = tip_commit->parents->item;
+	if (repo_parse_commit(repo, parent_commit)) {
+		ret = error(_("could not parse parent of '%s'"), branch);
+		goto out;
+	}
+	oidcpy(&parent_tree_oid, get_commit_tree_oid(parent_commit));
+
+	if (stack_read_tree_into_index(repo, get_commit_tree_oid(tip_commit),
+				       &idx)) {
+		ret = error(_("could not read tip tree"));
+		goto out;
+	}
+	pathspec_argv[0] = pathspec_str;
+	pathspec_argv[1] = NULL;
+	parse_pathspec(&pathspec, PATHSPEC_ALL_MAGIC, 0, NULL, pathspec_argv);
+
+	for (i = 0; i < idx.cache_nr; ) {
+		struct cache_entry *ce = idx.cache[i];
+		struct object_id poid;
+		unsigned short pmode;
+
+		if (!ce_path_match(&idx, ce, &pathspec, NULL)) {
+			i++;
+			continue;
+		}
+		if (!get_tree_entry(repo, &parent_tree_oid, ce->name, &poid,
+				    &pmode)) {
+			if (!oideq(&ce->oid, &poid) || ce->ce_mode != pmode) {
+				struct cache_entry *nce =
+					make_cache_entry(&idx, pmode, &poid,
+							 ce->name, 0, 0);
+				if (!nce) {
+					ret = error(_("could not build cache "
+						      "entry for '%s'"),
+						    ce->name);
+					goto out;
+				}
+				nce->ce_flags |= CE_VALID;
+				remove_index_entry_at(&idx, i);
+				add_index_entry(&idx, nce,
+						ADD_CACHE_OK_TO_ADD |
+						ADD_CACHE_OK_TO_REPLACE);
+				matched = 1;
+				continue;
+			}
+		} else {
+			remove_index_entry_at(&idx, i);
+			matched = 1;
+			continue;
+		}
+		i++;
+	}
+	if (!matched) {
+		ret = error(_("no matching changes between '%s' and its "
+			      "parent for '%s'"), branch, pathspec_str);
+		goto out;
+	}
+
+	{
+		char *idx_path = repo_git_path(repo, "stack-split-index");
+		int rc = write_index_as_tree(&new_t1, &idx, idx_path,
+					    WRITE_TREE_SILENT, NULL);
+		unlink(idx_path);
+		free(idx_path);
+		if (rc) {
+			ret = error(_("failed to write split tree"));
+			goto out;
+		}
+	}
+
+	/* C1: current branch's new tip (without the pathspec changes). */
+	tip_msg = stack_commit_message(repo, tip_commit);
+	commit_list_insert(parent_commit, &p1);
+	if (commit_tree_extended(tip_msg, strlen(tip_msg), &new_t1, p1,
+				 &c1_oid, NULL, NULL, NULL, NULL)) {
+		ret = error(_("failed to create base commit"));
+		goto out;
+	}
+	/* C2: the moved-out changes, on top of C1 (the new branch tip). */
+	{
+		const char *m = "split: moved out";
+		struct commit *c1c = lookup_commit_reference(repo, &c1_oid);
+		commit_list_insert(c1c, &p2);
+		if (commit_tree_extended(m, strlen(m),
+					 get_commit_tree_oid(tip_commit), p2,
+					 &c2_oid, NULL, NULL, NULL, NULL)) {
+			ret = error(_("failed to create split commit"));
+			goto out;
+		}
+	}
+
+	/* Capture the split branch's direct children before mutating cs. */
+	for (i = 0; i < (int)cs.nr; i++)
+		if (cs.members[i].parent == cur)
+			nchildren++;
+	if (nchildren) {
+		int c = 0;
+		child_idx = xcalloc(nchildren, sizeof(*child_idx));
+		for (i = 0; i < (int)cs.nr; i++)
+			if (cs.members[i].parent == cur)
+				child_idx[c++] = i;
+	}
+
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	strbuf_addf(&new_ref, "refs/heads/%s", new_name);
+	strbuf_addf(&msg, "stack(split): %s", branch);
+	tx = ref_store_transaction_begin(get_main_ref_store(repo), 0, &err);
+	if (!tx ||
+	    ref_transaction_update(tx, head_ref.buf, &c1_oid,
+				   &cs.members[cur].tip, NULL, NULL, 0,
+				   msg.buf, &err) ||
+	    ref_transaction_update(tx, new_ref.buf, &c2_oid,
+				   null_oid(the_hash_algo), NULL, NULL, 0,
+				   msg.buf, &err) ||
+	    ref_transaction_commit(tx, &err)) {
+		ret = error("%s", err.buf);
+		goto out;
+	}
+
+	/* Re-splice descendants onto the new branch (C2). */
+	if (nchildren) {
+		newidx = cs.nr;
+		ALLOC_GROW(cs.members, cs.nr + 1, cs.alloc);
+		memset(&cs.members[newidx], 0, sizeof(cs.members[newidx]));
+		cs.members[newidx].name = xstrdup(new_name);
+		oidcpy(&cs.members[newidx].tip, &c2_oid);
+		cs.members[newidx].commit = lookup_commit_reference(repo, &c2_oid);
+		cs.members[newidx].parent = cur;
+		oidcpy(&cs.members[newidx].branch_point, &c1_oid);
+		cs.nr++;
+
+		oidcpy(&cs.members[cur].tip, &c1_oid);
+		cs.members[cur].commit = lookup_commit_reference(repo, &c1_oid);
+		for (i = 0; i < nchildren; i++)
+			cs.members[child_idx[i]].parent = newidx;
+
+		scope = xcalloc(cs.nr, sizeof(*scope));
+		scope_mark_subtree(&cs, newidx, scope);
+		scope[newidx] = 0;
+		if (stack_splice_members(repo, &cs, scope, branch)) {
+			ret = -1;
+			goto out;
+		}
+	}
+
+	ret = stack_hard_reset(repo, branch);
+
+out:
+	if (tx)
+		ref_transaction_free(tx);
+	if (cs_ok)
+		change_set_clear(&cs);
+	free_commit_list(p1);
+	free_commit_list(p2);
+	free(tip_msg);
+	free(child_idx);
+	free(scope);
+	clear_pathspec(&pathspec);
+	release_index(&idx);
+	strbuf_release(&head_ref);
+	strbuf_release(&new_ref);
+	strbuf_release(&msg);
+	strbuf_release(&err);
+	return ret;
+}
+
+static int stack_split(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	int by_commit = 0, by_file = 0;
+	struct option opts[] = {
+		OPT_BOOL(0, "by-commit", &by_commit,
+			 N_("split at commit boundaries; arguments name the "
+			    "new branches")),
+		OPT_BOOL(0, "by-file", &by_file,
+			 N_("split the tip commit; arguments are <pathspec> "
+			    "<new-branch>")),
+		OPT_END(),
+	};
+	const char * const usage[] = {
+		N_("git stack split (--by-commit <name>... | "
+		   "--by-file <pathspec> <name>)"),
+		NULL,
+	};
+	char *branch = NULL;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (by_commit + by_file != 1)
+		return error(_("exactly one of --by-commit or --by-file is "
+			       "required"));
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (by_commit) {
+		if (argc < 1) {
+			ret = error(_("--by-commit requires at least one new "
+				      "branch name"));
+			goto out;
+		}
+		ret = stack_split_by_commit(repo, branch, argv, argc);
+	} else {
+		if (argc != 2) {
+			ret = error(_("--by-file requires <pathspec> "
+				      "<new-branch>"));
+			goto out;
+		}
+		ret = stack_split_by_file(repo, branch, argv[0], argv[1]);
+	}
+
+out:
+	free(branch);
+	return ret;
+}
+
+/*
+ * reorder: replay a contiguous leg segment in a new order. The named branches
+ * must form a single chain (exactly one has a parent outside the set) and no
+ * out-of-set branch may hang off the set (no orphans). Parent pointers are
+ * reassigned into the requested order and the segment is replayed through the
+ * shared splice engine; each branch's own commits ride onto its new parent.
+ */
+static int stack_reorder(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = {
+		N_("git stack reorder <branch> <branch>..."),
+		NULL,
+	};
+	char *entry = NULL;
+	struct change_set cs;
+	int *order = NULL;
+	char *named = NULL, *scope = NULL;
+	int ret = 0, cs_ok = 0, k, i, ext = STACK_PARENT_TRUNK, ext_count = 0;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc < 2)
+		return error(_("at least two branches are required to reorder"));
+	k = argc;
+
+	if (stack_check_no_inflight(repo))
+		return -1;
+	entry = stack_current_branch(repo);
+	if (!entry)
+		return error(_("HEAD is detached; check out a branch first"));
+
+	if (stack_build(repo, entry, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+
+	order = xcalloc(k, sizeof(*order));
+	named = xcalloc(cs.nr, sizeof(*named));
+	for (i = 0; i < k; i++) {
+		int m = change_set_index(&cs, argv[i]);
+		if (m < 0) {
+			ret = error(_("'%s' is not a member of the stack"),
+				    argv[i]);
+			goto out;
+		}
+		if (named[m]) {
+			ret = error(_("branch '%s' named twice"), argv[i]);
+			goto out;
+		}
+		named[m] = 1;
+		order[i] = m;
+	}
+
+	/* Exactly one named branch may have a parent outside the set. */
+	for (i = 0; i < k; i++) {
+		int p = cs.members[order[i]].parent;
+		if (p == STACK_PARENT_TRUNK || !named[p]) {
+			ext = p;
+			ext_count++;
+		}
+	}
+	if (ext_count != 1) {
+		ret = error(_("the named branches are not a contiguous chain"));
+		goto out;
+	}
+	/* No out-of-set branch may depend on a named branch. */
+	for (i = 0; i < (int)cs.nr; i++) {
+		int p;
+		if (named[i])
+			continue;
+		p = cs.members[i].parent;
+		if (p != STACK_PARENT_TRUNK && named[p]) {
+			ret = error(_("reorder would orphan '%s' (its parent "
+				      "'%s' is in the set)"),
+				    cs.members[i].name, cs.members[p].name);
+			goto out;
+		}
+	}
+
+	for (i = 0; i < k; i++)
+		cs.members[order[i]].parent = (i == 0) ? ext : order[i - 1];
+	if (ext == STACK_PARENT_TRUNK)
+		cs.root = order[0];
+
+	scope = xcalloc(cs.nr, sizeof(*scope));
+	for (i = 0; i < k; i++)
+		scope[order[i]] = 1;
+	ret = stack_splice_members(repo, &cs, scope, entry);
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	free(order);
+	free(named);
+	free(scope);
+	free(entry);
+	return ret;
+}
+
+/* ---- absorb ---- */
+
+struct absorb_paths_ctx {
+	struct string_list *paths;
+};
+
+static void absorb_collect_paths_cb(struct diff_queue_struct *q,
+				    struct diff_options *opt UNUSED, void *data)
+{
+	struct absorb_paths_ctx *ctx = data;
+	int i;
+	for (i = 0; i < q->nr; i++) {
+		struct diff_filepair *p = q->queue[i];
+		/* Renames carry the old path in p->one (M13). */
+		if (p->one->path && *p->one->path &&
+		    (!p->two->path || strcmp(p->one->path, p->two->path)))
+			string_list_append(ctx->paths, p->one->path);
+		if (p->two->path && *p->two->path)
+			string_list_append(ctx->paths, p->two->path);
+	}
+	string_list_sort(ctx->paths);
+	string_list_remove_duplicates(ctx->paths, 0);
+}
+
+static int absorb_collect_modified_paths(struct repository *repo,
+					 const struct object_id *head_tree,
+					 struct string_list *paths)
+{
+	struct diff_options opt;
+	struct absorb_paths_ctx ctx = { .paths = paths };
+	repo_diff_setup(repo, &opt);
+	opt.output_format = DIFF_FORMAT_CALLBACK;
+	opt.format_callback = absorb_collect_paths_cb;
+	opt.format_callback_data = &ctx;
+	opt.flags.recursive = 1;
+	diff_setup_done(&opt);
+	if (do_diff_cache(head_tree, &opt))
+		return -1;
+	diffcore_std(&opt);
+	diff_flush(&opt);
+	return 0;
+}
+
+/* Most recent commit in (base, leaf] touching <path>, else -1. */
+static int absorb_find_target(struct repository *repo,
+			      const struct object_id *base,
+			      const struct object_id *leaf,
+			      const char *path, struct object_id *out)
+{
+	struct rev_info revs;
+	struct setup_revision_opt s_r_opt = { 0 };
+	struct commit *c;
+	const char *argv[5];
+	int found = -1;
+	char *range = xstrfmt("%s..%s", oid_to_hex(base), oid_to_hex(leaf));
+
+	repo_init_revisions(repo, &revs, NULL);
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	argv[0] = "stack-absorb";
+	argv[1] = range;
+	argv[2] = "--";
+	argv[3] = path;
+	argv[4] = NULL;
+	setup_revisions(4, argv, &revs, &s_r_opt);
+	if (prepare_revision_walk(&revs))
+		goto out;
+	while ((c = get_revision(&revs))) {
+		oidcpy(out, &c->object.oid);
+		found = 0;
+		break;
+	}
+out:
+	release_revisions(&revs);
+	free(range);
+	return found;
+}
+
+/* Overlay <paths> from the live index onto <base_tree>, write *out. */
+static int absorb_build_fixup_tree(struct repository *repo,
+				   const struct object_id *base_tree,
+				   const struct string_list *paths,
+				   struct object_id *out)
+{
+	struct index_state idx = INDEX_STATE_INIT(repo);
+	struct tree *tree;
+	int i, ret = 0;
+
+	if (stack_read_tree_into_index(repo, base_tree, &idx)) {
+		ret = error(_("could not read base tree"));
+		goto out;
+	}
+	for (i = 0; i < paths->nr; i++) {
+		const char *p = paths->items[i].string;
+		int pos = index_name_pos(repo->index, p, strlen(p));
+		struct cache_entry *src, *nce;
+		int existing;
+
+		if (pos < 0) {
+			existing = index_name_pos(&idx, p, strlen(p));
+			if (existing >= 0)
+				remove_index_entry_at(&idx, existing);
+			continue;
+		}
+		src = repo->index->cache[pos];
+		nce = make_cache_entry(&idx, src->ce_mode, &src->oid, p, 0, 0);
+		if (!nce) {
+			ret = error(_("could not build cache entry for '%s'"), p);
+			goto out;
+		}
+		nce->ce_flags |= CE_VALID;
+		existing = index_name_pos(&idx, p, strlen(p));
+		if (existing >= 0)
+			remove_index_entry_at(&idx, existing);
+		add_index_entry(&idx, nce,
+				ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
+	}
+	tree = write_in_core_index_as_tree(repo, &idx);
+	if (!tree) {
+		ret = error(_("could not write fixup tree"));
+		goto out;
+	}
+	oidcpy(out, &tree->object.oid);
+out:
+	release_index(&idx);
+	return ret;
+}
+
+static char *absorb_subject_of(struct repository *repo,
+			       const struct object_id *oid)
+{
+	struct commit *c = lookup_commit_reference(repo, oid);
+	const char *raw, *body;
+	char *line, *eol;
+	if (!c || repo_parse_commit(repo, c))
+		return NULL;
+	raw = repo_get_commit_buffer(repo, c, NULL);
+	if (!raw)
+		return NULL;
+	body = strstr(raw, "\n\n");
+	if (!body) {
+		repo_unuse_commit_buffer(repo, c, raw);
+		return NULL;
+	}
+	body += 2;
+	eol = strchr(body, '\n');
+	line = eol ? xmemdupz(body, eol - body) : xstrdup(body);
+	repo_unuse_commit_buffer(repo, c, raw);
+	return line;
+}
+
+static int stack_absorb(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	struct option opts[] = { OPT_END() };
+	const char * const usage[] = { N_("git stack absorb"), NULL };
+	char *branch = NULL;
+	struct change_set cs;
+	struct commit *tip_commit, *fork_commit;
+	struct object_id branch_tip, running_head, running_tree, new_tip;
+	struct string_list paths = STRING_LIST_INIT_DUP;
+	struct strmap target_to_paths = STRMAP_INIT;
+	struct string_list ordered = STRING_LIST_INIT_DUP;
+	struct strbuf head_ref = STRBUF_INIT;
+	char *scope = NULL;
+	int ret = 0, idx, cs_ok = 0, i;
+
+	argc = parse_options(argc, argv, prefix, opts, usage, 0);
+	if (argc)
+		usage_with_options(usage, opts);
+
+	branch = stack_current_branch(repo);
+	if (!branch)
+		return error(_("HEAD is detached; check out a branch first"));
+	if (stack_check_no_inflight(repo)) {
+		ret = -1;
+		goto out;
+	}
+
+	if (stack_build(repo, branch, NULL, &cs)) {
+		ret = -1;
+		goto out;
+	}
+	cs_ok = 1;
+	idx = change_set_index(&cs, branch);
+	if (idx < 0) {
+		ret = error(_("'%s' is not a member of the stack"), branch);
+		goto out;
+	}
+	oidcpy(&branch_tip, &cs.members[idx].tip);
+	tip_commit = lookup_commit_reference(repo, &branch_tip);
+	fork_commit = lookup_commit_reference(repo, &cs.fork);
+	if (!tip_commit || !fork_commit) {
+		ret = error(_("could not parse stack commits"));
+		goto out;
+	}
+
+	if (repo_read_index(repo) < 0) {
+		ret = error(_("could not read index"));
+		goto out;
+	}
+	if (absorb_collect_modified_paths(repo,
+					  get_commit_tree_oid(tip_commit),
+					  &paths)) {
+		ret = error(_("could not collect staged changes"));
+		goto out;
+	}
+	if (!paths.nr) {
+		ret = error(_("no staged changes to absorb"));
+		goto out;
+	}
+
+	/* Route each path to the most recent leg commit that touched it. */
+	for (i = 0; i < paths.nr; i++) {
+		const char *path = paths.items[i].string;
+		struct object_id target;
+		char *hex;
+		struct string_list *bucket;
+
+		if (absorb_find_target(repo, &cs.fork, &branch_tip, path,
+				       &target)) {
+			warning(_("skipping new path '%s' (no commit in the "
+				  "stack touches it)"), path);
+			continue;
+		}
+		hex = xstrdup(oid_to_hex(&target));
+		bucket = strmap_get(&target_to_paths, hex);
+		if (!bucket) {
+			bucket = xmalloc(sizeof(*bucket));
+			string_list_init_dup(bucket);
+			strmap_put(&target_to_paths, hex, bucket);
+		}
+		string_list_append(bucket, path);
+		free(hex);
+	}
+
+	/* Order targets oldest-first to match the autosquash slot order. */
+	{
+		struct object_id *range = NULL;
+		int n = 0;
+		if (stack_collect_range(repo, &cs.fork, &branch_tip, &range,
+					&n)) {
+			ret = error(_("could not order absorb targets"));
+			goto out;
+		}
+		for (i = 0; i < n; i++) {
+			const char *hex = oid_to_hex(&range[i]);
+			if (strmap_get(&target_to_paths, hex))
+				string_list_append(&ordered, hex);
+		}
+		free(range);
+	}
+	if (!ordered.nr) {
+		ret = error(_("no staged paths route to any commit in the "
+			      "stack"));
+		goto out;
+	}
+
+	/* Build a chain of fixup! commits on top of the branch tip. */
+	oidcpy(&running_head, &branch_tip);
+	oidcpy(&running_tree, get_commit_tree_oid(tip_commit));
+	for (i = 0; i < ordered.nr; i++) {
+		const char *hex = ordered.items[i].string;
+		struct string_list *bucket = strmap_get(&target_to_paths, hex);
+		struct object_id target_oid, new_tree, new_commit;
+		struct commit *running_commit;
+		struct commit_list *parents = NULL;
+		char *subj, *fixup_msg;
+
+		if (get_oid_hex(hex, &target_oid)) {
+			ret = error(_("internal: bad target oid"));
+			goto out;
+		}
+		if (absorb_build_fixup_tree(repo, &running_tree, bucket,
+					    &new_tree)) {
+			ret = -1;
+			goto out;
+		}
+		running_commit = lookup_commit_reference(repo, &running_head);
+		commit_list_insert(running_commit, &parents);
+		subj = absorb_subject_of(repo, &target_oid);
+		if (!subj) {
+			free_commit_list(parents);
+			ret = error(_("could not read subject of target %s"),
+				    oid_to_hex(&target_oid));
+			goto out;
+		}
+		fixup_msg = xstrfmt("fixup! %s\n", subj);
+		free(subj);
+		if (commit_tree_extended(fixup_msg, strlen(fixup_msg), &new_tree,
+					 parents, &new_commit, NULL, NULL,
+					 NULL, NULL)) {
+			free(fixup_msg);
+			free_commit_list(parents);
+			ret = error(_("failed to create fixup commit"));
+			goto out;
+		}
+		free(fixup_msg);
+		free_commit_list(parents);
+		oidcpy(&running_head, &new_commit);
+		oidcpy(&running_tree, &new_tree);
+	}
+
+	/* Advance the branch to the fixup-chain tip, then autosquash-replay. */
+	strbuf_addf(&head_ref, "refs/heads/%s", branch);
+	if (refs_update_ref(get_main_ref_store(repo), "stack(absorb)",
+			    head_ref.buf, &running_head, &branch_tip, 0,
+			    UPDATE_REFS_MSG_ON_ERR)) {
+		ret = error(_("could not advance '%s' to the fixup chain"),
+			    head_ref.buf);
+		goto out;
+	}
+	clear_object_flags(repo, ALL_REV_FLAGS);
+	if (stack_run_splice_sequencer(repo, fork_commit, cs.trunk, &cs.fork,
+				       &running_head, 1 /* autosquash */,
+				       1 /* update_refs */, head_ref.buf,
+				       "absorb")) {
+		ret = error(_("absorb sequencer run failed"));
+		goto out;
+	}
+
+	if (stack_switch_worktree(repo, branch)) {
+		ret = -1;
+		goto out;
+	}
+
+	/* Re-splice descendants of the branch onto its rewritten tip. */
+	if (refs_read_ref(get_main_ref_store(repo), head_ref.buf, &new_tip)) {
+		ret = error(_("could not read '%s'"), head_ref.buf);
+		goto out;
+	}
+	oidcpy(&cs.members[idx].tip, &new_tip);
+	scope = stack_descendants_scope(&cs, idx);
+	ret = stack_splice_members(repo, &cs, scope, branch);
+
+out:
+	if (cs_ok)
+		change_set_clear(&cs);
+	{
+		struct hashmap_iter it;
+		struct strmap_entry *e;
+		strmap_for_each_entry(&target_to_paths, &it, e) {
+			struct string_list *bucket = e->value;
+			string_list_clear(bucket, 0);
+			free(bucket);
+		}
+		strmap_clear(&target_to_paths, 0);
+	}
+	string_list_clear(&paths, 0);
+	string_list_clear(&ordered, 0);
+	free(scope);
+	strbuf_release(&head_ref);
+	free(branch);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Stubs for commands implemented in later phases.                    */
 /* ------------------------------------------------------------------ */
 
@@ -1878,9 +2840,6 @@ static int stack_pending(const char *name)
 		return stack_pending(label);                               \
 	}
 
-STACK_STUB(stack_split, "split")
-STACK_STUB(stack_reorder, "reorder")
-STACK_STUB(stack_absorb, "absorb")
 STACK_STUB(stack_continue, "continue")
 STACK_STUB(stack_abort, "abort")
 STACK_STUB(stack_undo, "undo")
