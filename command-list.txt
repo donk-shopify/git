@@ -187,6 +187,7 @@ git-show-branch                         ancillaryinterrogators          complete
 git-show-index                          plumbinginterrogators
 git-show-ref                            plumbinginterrogators
 git-sparse-checkout                     mainporcelain
+git-stack                               mainporcelain
 git-stage                                                               complete
 git-stash                               mainporcelain
 git-status                              mainporcelain           info

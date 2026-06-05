@@ -1,0 +1,145 @@
+git-stack(1)
+============
+
+NAME
+----
+git-stack - Manage stacked branches derived from git topology
+
+
+SYNOPSIS
+--------
+[verse]
+'git stack show' [<branch>] [<trunk>] [--parent] [--children] [--porcelain]
+'git stack rebase' [<branch>] [<trunk>] [--only] [--all] [--descendants]
+'git stack prune' <remote> [<branch>] [<trunk>] [--dry-run]
+'git stack create' <name>
+'git stack delete' <branch> [--force]
+'git stack pop' [<trunk>]
+'git stack rename' <new>
+'git stack modify' [-c] [-m <msg>]
+'git stack squash' [-m <msg>]
+'git stack fold' [--keep]
+'git stack move' <branch> --to <new-parent> [--only]
+
+
+DESCRIPTION
+-----------
+A *stack* is a set of branches that fork from a long-lived integration
+branch (the *trunk*, e.g. `main`) at a single commit and build on one
+another, possibly fanning out into a tree. `git stack` treats a stack as a
+region of pure git topology: relationships are recomputed on demand from the
+branch refs plus the trunk, using only `merge-base` and ref containment.
+
+Nothing about a stack is persisted. There are *no* extra refs and *no*
+config entries that record parent identity, base anchors, the trunk, or any
+other stack state. This has two consequences:
+
+* **Minimal.** Deleting, renaming, or rewriting branches needs no
+  bookkeeping; the graph simply re-derives. There is no metadata to leave
+  half-written or stale.
+
+* **Transferable by construction.** Because a stack is only its ordinary
+  branch refs, publishing it is `git push <remote> <branch>...` and
+  reconstituting it elsewhere is `git fetch` followed by `git stack show`.
+  No config or repo-private refs need to be copied.
+
+The trunk is never stored. It is taken from an optional argument, otherwise
+auto-detected from `origin/HEAD`, then `main`, then `master`.
+
+Every command that starts an operation refuses to run on a detached HEAD;
+check out a branch first so the change-set is unambiguous.
+
+
+THE CHANGE-SET ALGORITHM
+------------------------
+Given any member branch, the full stacked forest is reconstructed in four
+phases:
+
+1. *Fork commit* `FORK = merge-base(<branch>, <trunk>)`. Every member of a
+   stack yields the same `FORK`, so the result is identical no matter which
+   member you start from.
+2. *Members.* Candidate branches are those that contain `FORK`; a candidate
+   is a member when `merge-base(candidate, trunk) == FORK`. This excludes
+   unrelated stacks that fork from the trunk at a different commit.
+3. *Parents.* Each member's parent is its closest in-tree ancestor branch.
+   A member with no in-tree ancestor is the *root change*; its parent is the
+   trunk. Two members sharing an exact tip (e.g. a freshly created child)
+   are ordered by branch age, the elder being the parent.
+4. *Walk.* A depth-first traversal from the root change visits every member.
+
+
+COMMANDS
+--------
+`show`::
+	Print the change-set. The default forest prints each member as
+	`{branch}:{tip} -> {parent}:{branch-point}`. `--parent` prints only the
+	inferred parent of `<branch>`; `--children` prints its inferred
+	children. `--porcelain` emits stable, tab-separated columns.
+
+`rebase`::
+	Replay each member's own commits onto its rebuilt parent, bottom-up.
+	With no scope flag the *leg* from the root change down to the named (or
+	current) branch is rebased. `--only` rebases just the current branch;
+	`--descendants` rebases it and everything below it; `--all` rebases the
+	whole stack. The flags combine to a union. Each branch that replays
+	cleanly commits its ref move in its own transaction, so a conflict
+	pauses with prior branches already landed. The trunk is taken locally;
+	no fetch is performed.
+
+`prune`::
+	Delete the local stack members that do not exist on `<remote>`, judged
+	from remote-tracking refs already present (no fetch). The checked-out
+	branch is protected. `--dry-run` lists what would be pruned.
+
+`create`::
+	Create a child branch off the current branch and switch to it. Staged
+	changes are committed onto the new child.
+
+`delete`::
+	Delete a branch ref. The checked-out branch is protected; children
+	re-root automatically.
+
+`pop`::
+	Delete the current branch and switch HEAD to its inferred parent.
+
+`rename`::
+	Rename the current branch and move HEAD to follow it.
+
+`modify`::
+	Amend HEAD (or, with `-c`, add a commit) and re-splice descendants.
+
+`squash`::
+	Collapse the current branch's commits into one (`-m` for the message)
+	and re-splice descendants.
+
+`fold`::
+	Fold the current branch's commits into its parent and delete the
+	branch (unless `--keep`); the branch's children re-splice onto the
+	parent.
+
+`move`::
+	Reparent `<branch>` onto `--to <new-parent>`. The default carries
+	descendants; `--only` moves just the branch.
+
+
+TRANSFER EXAMPLE
+----------------
+Publish a stack and reconstitute it in another clone with no copied state:
+
+----
+# author
+git push origin A B C
+
+# collaborator
+git fetch origin
+git checkout B
+git stack show
+----
+
+The collaborator's `git stack show` rebuilds the identical forest from the
+fetched branch refs alone.
+
+
+GIT
+---
+Part of the linkgit:git[1] suite
