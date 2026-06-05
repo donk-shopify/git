@@ -19,7 +19,13 @@ SYNOPSIS
 'git stack modify' [-c] [-m <msg>]
 'git stack squash' [-m <msg>]
 'git stack fold' [--keep]
+'git stack split' --by-commit <name>... | --by-file <pathspec> <name>
 'git stack move' <branch> --to <new-parent> [--only]
+'git stack reorder' <branch> <branch>...
+'git stack absorb'
+'git stack continue'
+'git stack abort'
+'git stack undo'
 
 
 DESCRIPTION
@@ -117,9 +123,56 @@ COMMANDS
 	branch (unless `--keep`); the branch's children re-splice onto the
 	parent.
 
+`split`::
+	Split the current branch into a chain of new branches. `--by-commit`
+	takes one commit per name from the top of the branch; `--by-file`
+	peels the changes matching `<pathspec>` out of the tip into a new
+	branch stacked above. Existing children re-root onto the new top
+	branch automatically.
+
 `move`::
 	Reparent `<branch>` onto `--to <new-parent>`. The default carries
 	descendants; `--only` moves just the branch.
+
+`reorder`::
+	Reorder a contiguous chain of branches into the given order, replaying
+	each branch's own commits onto its new parent.
+
+`absorb`::
+	Route the staged changes to the leg commits that last touched each
+	path, build `fixup!` commits, and autosquash-replay the leg.
+
+`continue`::
+	Resume a stack operation paused by a conflict: finish the conflicted
+	replay (after you resolve and `git add`), commit that branch's ref
+	move, and continue the remaining branches.
+
+`abort`::
+	Abort a paused stack operation: discard the conflicted replay and
+	restore every branch the operation recorded to its pre-operation
+	value, then reattach HEAD.
+
+`undo`::
+	Rewind the branches touched by the last stack operation, using the
+	ordinary reflog. Works on a detached HEAD.
+
+
+CONFLICTS AND RECOVERY
+----------------------
+A history-rewriting command (`rebase`, `modify`, `squash`, `fold`, `move`,
+`reorder`) replays each branch's commits onto its rebuilt parent. Before any
+ref moves it writes a *transient* plan under `$GIT_DIR/stack-rebase/` that
+records, per branch, the old base and original tip and a cursor into the
+walk. This plan is operation state, not stack metadata: it is never pushed,
+is deleted on completion or `abort`, and deleting it merely aborts the
+in-flight operation.
+
+If a replay conflicts, the operation pauses with git's native rebase state
+in place and the plan persisted. Resolve the conflict, `git add` the result,
+and run `git stack continue` to finish that branch and resume the rest; or
+run `git stack abort` to restore the pre-operation state. Branches that
+already replayed cleanly stay committed (the branch is the unit of
+atomicity). To rewind a *completed* operation, use `git stack undo`.
 
 
 TRANSFER EXAMPLE
