@@ -34,6 +34,7 @@
 #include "tree.h"
 #include "tree-walk.h"
 #include "wt-status.h"
+#include <dirent.h>
 
 /*
  * git stack — a topology-derived stacked-branch toolkit.
@@ -471,6 +472,401 @@ static void stack_dfs(const struct change_set *cs,
 }
 
 /* ------------------------------------------------------------------ */
+/* Phase 8 — the optional, non-authoritative on-disk cache.           */
+/*                                                                    */
+/* A pure performance aid: it lets a command answer parent/children/  */
+/* branch-point queries without re-running the ancestry/merge-base    */
+/* derivation (Phases 2-3, the costly part the research flagged as     */
+/* "looked like a hang"). Correctness ALWAYS comes from topology — a    */
+/* missing, stale, or corrupt cache only triggers a full rescan, never */
+/* a wrong answer. It lives under <GIT_COMMON_DIR>/stacks/ (outside the */
+/* transferable ref/object graph, so C1/C2 hold) and is safe to delete */
+/* at any time.                                                       */
+/*                                                                    */
+/* One binary record per stack, keyed by the root-change tip OID, so a */
+/* rebase that rewrites the root produces a new filename and orphans   */
+/* the old record (which a later scan prunes).                        */
+/* ------------------------------------------------------------------ */
+
+#define STACK_CACHE_SUBDIR "stacks"
+#define STACK_CACHE_MAGIC "STKC"
+#define STACK_CACHE_VERSION 2
+
+static void stack_cache_trace(const char *what, const char *detail)
+{
+	if (!getenv("GIT_STACK_TRACE_CACHE"))
+		return;
+	if (detail)
+		fprintf(stderr, "stack-cache: %s (%s)\n", what, detail);
+	else
+		fprintf(stderr, "stack-cache: %s\n", what);
+}
+
+static char *stack_cache_dir(struct repository *repo)
+{
+	return repo_common_path(repo, STACK_CACHE_SUBDIR);
+}
+
+static char *stack_cache_path(struct repository *repo,
+			      const struct object_id *root)
+{
+	return repo_common_path(repo, STACK_CACHE_SUBDIR "/%s",
+				oid_to_hex(root));
+}
+
+/*
+ * Coarse change signal: the count of local branch refs (names only, no object
+ * access). It moves whenever a branch is added or deleted ANYWHERE, which is
+ * the one mutation the per-member tip confirm below cannot detect. Iterating
+ * ref names is the cheap part of the derive; the expensive part the cache
+ * elides is the per-candidate merge-base/ancestry walk.
+ */
+static int stack_count_branches_cb(const struct reference *ref UNUSED,
+				   void *cb_data)
+{
+	(*(uint32_t *)cb_data)++;
+	return 0;
+}
+
+static uint32_t stack_branch_count(struct repository *repo)
+{
+	uint32_t n = 0;
+	refs_for_each_branch_ref(get_main_ref_store(repo),
+				 stack_count_branches_cb, &n);
+	return n;
+}
+
+/* Serialise/parse little-endian-independent scalars via raw memcpy. The cache
+ * is local and non-portable; a foreign-endian read simply misparses and falls
+ * back to a rescan, which is safe. */
+static void stack_put_u32(struct strbuf *buf, uint32_t v)
+{
+	strbuf_add(buf, &v, sizeof(v));
+}
+
+static int stack_get_u32(const char **p, const char *end, uint32_t *out)
+{
+	if (*p + sizeof(*out) > end)
+		return -1;
+	memcpy(out, *p, sizeof(*out));
+	*p += sizeof(*out);
+	return 0;
+}
+
+static void stack_put_oid(struct strbuf *buf, const struct object_id *oid,
+			  size_t rawsz)
+{
+	strbuf_add(buf, oid->hash, rawsz);
+}
+
+static int stack_get_oid(const char **p, const char *end,
+			 struct object_id *oid, size_t rawsz,
+			 int algo)
+{
+	if (*p + rawsz > end)
+		return -1;
+	oidread(oid, (const unsigned char *)*p, &hash_algos[algo]);
+	*p += rawsz;
+	return 0;
+}
+
+static void stack_put_str(struct strbuf *buf, const char *s)
+{
+	stack_put_u32(buf, (uint32_t)strlen(s));
+	strbuf_addstr(buf, s);
+}
+
+static int stack_get_str(const char **p, const char *end, char **out)
+{
+	uint32_t len;
+	if (stack_get_u32(p, end, &len))
+		return -1;
+	if (*p + len > end)
+		return -1;
+	*out = xmemdupz(*p, len);
+	*p += len;
+	return 0;
+}
+
+/*
+ * Write a record for `cs` under stacks/<root-OID>. Best-effort: any failure is
+ * silently ignored (the cache is non-authoritative). Skips stacks with no
+ * resolved root.
+ */
+static void stack_cache_write(struct repository *repo, const struct change_set *cs)
+{
+	size_t rawsz = repo->hash_algo->rawsz;
+	int algo = hash_algo_by_ptr(repo->hash_algo);
+	struct strbuf buf = STRBUF_INIT;
+	char *dir, *path;
+	size_t i;
+
+	if (cs->root < 0)
+		return;
+
+	dir = stack_cache_dir(repo);
+	if (!is_directory(dir) && safe_create_dir_in_gitdir(repo, dir)) {
+		free(dir);
+		return;
+	}
+	free(dir);
+
+	strbuf_add(&buf, STACK_CACHE_MAGIC, 4);
+	stack_put_u32(&buf, STACK_CACHE_VERSION);
+	stack_put_u32(&buf, (uint32_t)algo);
+	stack_put_u32(&buf, stack_branch_count(repo));
+	stack_put_oid(&buf, &cs->fork, rawsz);
+	stack_put_oid(&buf, &cs->members[cs->root].tip, rawsz);
+	stack_put_oid(&buf, &cs->trunk_tip, rawsz);
+	stack_put_str(&buf, cs->trunk);
+	stack_put_u32(&buf, (uint32_t)cs->nr);
+	stack_put_u32(&buf, (uint32_t)cs->root);
+	for (i = 0; i < cs->nr; i++) {
+		const struct stack_member *m = &cs->members[i];
+		stack_put_oid(&buf, &m->tip, rawsz);
+		stack_put_u32(&buf, (uint32_t)m->parent); /* -1 == trunk */
+		stack_put_oid(&buf, &m->branch_point, rawsz);
+		stack_put_str(&buf, m->name);
+	}
+
+	path = stack_cache_path(repo, &cs->members[cs->root].tip);
+	write_file_buf(path, buf.buf, buf.len);
+	free(path);
+	strbuf_release(&buf);
+}
+
+/*
+ * Parse a record file into `cs` (without yet validating against current refs).
+ * Returns 0 on a well-formed record, -1 on corruption/short read.
+ */
+static int stack_cache_parse(struct repository *repo, const char *path,
+			     struct change_set *cs, uint32_t *branch_count)
+{
+	struct strbuf buf = STRBUF_INIT;
+	const char *p, *end;
+	uint32_t version, algo, nr, root, i;
+	char *trunk = NULL;
+	size_t rawsz;
+	int ret = 0;
+
+	change_set_init(cs, repo);
+
+	if (strbuf_read_file(&buf, path, 0) < 0)
+		return -1;
+	p = buf.buf;
+	end = buf.buf + buf.len;
+
+	if (buf.len < 4 || memcmp(p, STACK_CACHE_MAGIC, 4)) {
+		ret = -1;
+		goto out;
+	}
+	p += 4;
+	if (stack_get_u32(&p, end, &version) || version != STACK_CACHE_VERSION ||
+	    stack_get_u32(&p, end, &algo) ||
+	    algo != (uint32_t)hash_algo_by_ptr(repo->hash_algo) ||
+	    stack_get_u32(&p, end, branch_count)) {
+		ret = -1;
+		goto out;
+	}
+	rawsz = repo->hash_algo->rawsz;
+	{
+		struct object_id root_oid;
+		if (stack_get_oid(&p, end, &cs->fork, rawsz, algo) ||
+		    stack_get_oid(&p, end, &root_oid, rawsz, algo) ||
+		    stack_get_oid(&p, end, &cs->trunk_tip, rawsz, algo) ||
+		    stack_get_str(&p, end, &trunk) ||
+		    stack_get_u32(&p, end, &nr) ||
+		    stack_get_u32(&p, end, &root)) {
+			ret = -1;
+			goto out;
+		}
+	}
+	cs->trunk = trunk;
+	trunk = NULL;
+	cs->root = (int)root;
+
+	for (i = 0; i < nr; i++) {
+		struct stack_member *m;
+		uint32_t parent;
+		char *name = NULL;
+		struct object_id tip, bp;
+		if (stack_get_oid(&p, end, &tip, rawsz, algo) ||
+		    stack_get_u32(&p, end, &parent) ||
+		    stack_get_oid(&p, end, &bp, rawsz, algo) ||
+		    stack_get_str(&p, end, &name)) {
+			ret = -1;
+			goto out;
+		}
+		ALLOC_GROW(cs->members, cs->nr + 1, cs->alloc);
+		m = &cs->members[cs->nr];
+		memset(m, 0, sizeof(*m));
+		m->name = name;
+		oidcpy(&m->tip, &tip);
+		m->parent = (int)parent; /* (uint32_t)-1 round-trips to -1 */
+		oidcpy(&m->branch_point, &bp);
+		cs->nr++;
+	}
+	if (cs->root < 0 || (size_t)cs->root >= cs->nr) {
+		ret = -1;
+		goto out;
+	}
+out:
+	free(trunk);
+	strbuf_release(&buf);
+	if (ret)
+		change_set_clear(cs);
+	return ret;
+}
+
+/*
+ * Confirm a parsed record still matches the repository, using only cheap ref
+ * reads (no ancestry, no merge-base). Returns 1 if the cache is trustworthy.
+ *
+ * Correctness argument: the branch count detects any add/delete of a branch
+ * anywhere; the per-member tip confirm detects any member tip move or member
+ * deletion; the trunk tip confirm detects a trunk move (which could shift
+ * FORK). With the count and all tips unchanged, the membership and shape of
+ * the change-set cannot have changed, so the cached edges are exact.
+ */
+static int stack_cache_valid(struct repository *repo, const struct change_set *cs,
+			     uint32_t cached_count)
+{
+	struct object_id oid;
+	size_t i;
+
+	if (stack_branch_count(repo) != cached_count)
+		return 0;
+	if (stack_read_branch_tip(repo, cs->trunk, &oid) ||
+	    !oideq(&oid, &cs->trunk_tip))
+		return 0;
+	for (i = 0; i < cs->nr; i++) {
+		if (stack_read_branch_tip(repo, cs->members[i].name, &oid))
+			return 0;
+		if (!oideq(&oid, &cs->members[i].tip))
+			return 0;
+	}
+	return 1;
+}
+
+/* Fill in the parsed/derived bookkeeping a fresh change_set carries (commit
+ * pointers and branch ages) that the on-disk record omits. */
+static int stack_cache_hydrate(struct repository *repo, struct change_set *cs)
+{
+	size_t i;
+	cs->trunk_commit = lookup_commit_reference(repo, &cs->trunk_tip);
+	if (!cs->trunk_commit)
+		return -1;
+	for (i = 0; i < cs->nr; i++) {
+		cs->members[i].commit =
+			lookup_commit_reference(repo, &cs->members[i].tip);
+		if (!cs->members[i].commit)
+			return -1;
+		cs->members[i].age =
+			stack_branch_age(repo, cs->members[i].name);
+	}
+	return 0;
+}
+
+/*
+ * Try to answer `branch`/`trunk_arg` from the cache. Scans the small stacks/
+ * directory for a record that (a) was built for the same trunk and (b) lists
+ * `branch` as a member, then validates it cheaply. On a validated hit fills
+ * *cs and returns 0; otherwise returns -1 and leaves *cs untouched. Records
+ * that are corrupt or fully stale are pruned opportunistically.
+ */
+static int stack_cache_try_load(struct repository *repo, const char *branch,
+				const char *trunk_arg, struct change_set *cs)
+{
+	struct strbuf trunk = STRBUF_INIT;
+	char *dir = stack_cache_dir(repo);
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	int found = 0;
+
+	if (!d)
+		goto out;
+	if (stack_resolve_trunk(repo, trunk_arg, &trunk))
+		goto out;
+
+	while (!found && (de = readdir_skip_dot_and_dotdot(d))) {
+		struct change_set cand;
+		uint32_t cached_count;
+		char *path = repo_common_path(repo, STACK_CACHE_SUBDIR "/%s",
+					      de->d_name);
+
+		struct object_id root_now;
+
+		if (stack_cache_parse(repo, path, &cand, &cached_count)) {
+			unlink(path); /* corrupt: prune */
+			free(path);
+			continue;
+		}
+		/*
+		 * The filename is the root change's tip OID. If that branch no
+		 * longer points there the record is definitively superseded (a
+		 * rewrite of the root produced a new key); prune the orphan so
+		 * the directory cannot grow without bound. A record whose root
+		 * is unchanged but whose other members moved is left for the
+		 * validity check, then simply overwritten under the same key.
+		 */
+		if (stack_read_branch_tip(repo, cand.members[cand.root].name,
+					  &root_now) ||
+		    !oideq(&root_now, &cand.members[cand.root].tip)) {
+			unlink(path);
+			change_set_clear(&cand);
+			free(path);
+			continue;
+		}
+		if (strcmp(cand.trunk, trunk.buf) ||
+		    change_set_index(&cand, branch) < 0) {
+			change_set_clear(&cand);
+			free(path);
+			continue;
+		}
+		if (!stack_cache_valid(repo, &cand, cached_count)) {
+			change_set_clear(&cand);
+			free(path);
+			continue;
+		}
+		if (stack_cache_hydrate(repo, &cand)) {
+			change_set_clear(&cand);
+			free(path);
+			continue;
+		}
+		*cs = cand;
+		found = 1;
+		free(path);
+	}
+	closedir(d);
+out:
+	strbuf_release(&trunk);
+	free(dir);
+	return found ? 0 : -1;
+}
+
+/*
+ * Read-path entry point: answer from the cache when possible, otherwise derive
+ * the change-set from topology (Phases 1-4) and warm the cache. Behaves
+ * identically to stack_build() in every observable way; the cache only changes
+ * how the answer is obtained, never the answer (Phase 8 invariant).
+ */
+static int stack_build_cached(struct repository *repo, const char *branch,
+			      const char *trunk_arg, struct change_set *cs)
+{
+	int ret;
+
+	if (!stack_cache_try_load(repo, branch, trunk_arg, cs)) {
+		stack_cache_trace("hit", branch);
+		return 0;
+	}
+	stack_cache_trace("miss", branch);
+	ret = stack_build(repo, branch, trunk_arg, cs);
+	if (!ret)
+		stack_cache_write(repo, cs);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Shared command preamble.                                           */
 /* ------------------------------------------------------------------ */
 
@@ -545,7 +941,7 @@ static int stack_show(int argc, const char **argv, const char *prefix,
 	if (!branch)
 		return error(_("HEAD is detached; check out a branch first"));
 
-	if (stack_build(repo, branch, trunk_arg, &cs)) {
+	if (stack_build_cached(repo, branch, trunk_arg, &cs)) {
 		ret = -1;
 		goto out;
 	}

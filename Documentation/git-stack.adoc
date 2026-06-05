@@ -175,6 +175,24 @@ already replayed cleanly stay committed (the branch is the unit of
 atomicity). To rewind a *completed* operation, use `git stack undo`.
 
 
+PERFORMANCE CACHE
+-----------------
+Deriving the change-set runs a `merge-base`/ancestry walk over the candidate
+branches on every command. To avoid repeating that walk, `git stack` keeps an
+optional, non-authoritative cache under `<GIT_COMMON_DIR>/stacks/`: one binary
+record per stack, keyed by the root change's tip OID.
+
+The cache is a pure performance aid and never changes a result. It records the
+member tips and inferred edges plus a cheap validation signal (the local
+branch-ref count and each member's tip). A read trusts the record only when the
+branch count and every member and trunk tip are unchanged; any branch add or
+delete, any tip move, corruption, or a missing record forces a full topology
+re-derive (which then rewrites the record). Because correctness always comes
+from topology, the cache lives outside the transferable ref/object graph, is
+never pushed, and is safe to delete at any time. Set `GIT_STACK_TRACE_CACHE` in
+the environment to trace cache hits and misses.
+
+
 TRANSFER EXAMPLE
 ----------------
 Publish a stack and reconstitute it in another clone with no copied state:
