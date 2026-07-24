@@ -3,21 +3,29 @@
  */
 
 #include "builtin.h"
+#include "commit.h"
 #include "config.h"
 #include "date.h"
 #include "gettext.h"
 #include "hex.h"
 #include "ident.h"
+#include "merge-ll.h"
+#include "object.h"
+#include "odb.h"
 #include "parse-options.h"
+#include "read-cache-ll.h"
 #include "refs.h"
 #include "refspec.h"
 #include "remote.h"
 #include "repository.h"
 #include "reset.h"
+#include "run-command.h"
 #include "strand.h"
 #include "strbuf.h"
 #include "string-list.h"
 #include "transport.h"
+#include "tree-walk.h"
+#include "xdiff-interface.h"
 
 static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands new [--target <branch>] [--id <id>] [--name <name>]\n"
@@ -28,6 +36,7 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands rm [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands materialize [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]"),
 	N_("(EXPERIMENTAL!) git strands archive [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]"),
+	N_("(EXPERIMENTAL!) git strands intent (synthesize|show|list|check) [<args>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
@@ -1595,6 +1604,533 @@ static int subcmd_archive(int argc, const char **argv, const char *prefix,
 	return 0;
 }
 
+/* Read the blob at `path` in the tree of commit `oid` into `out`; 0 if present. */
+static int read_path_at(struct repository *repo, const struct object_id *oid,
+			const char *path, struct strbuf *out)
+{
+	struct commit *c = lookup_commit(repo, oid);
+	struct object_id blob;
+	unsigned short mode;
+	enum object_type type;
+	unsigned long size;
+	void *buf;
+
+	if (!c || repo_parse_commit(repo, c))
+		return -1;
+	if (get_tree_entry(repo, get_commit_tree_oid(c), path, &blob, &mode))
+		return -1;
+	buf = odb_read_object(repo->objects, &blob, &type, &size);
+	if (!buf || type != OBJ_BLOB) {
+		free(buf);
+		return -1;
+	}
+	strbuf_add(out, buf, size);
+	free(buf);
+	return 0;
+}
+
+/* Populate each branch's parent from its manifest fragment. */
+static void fill_branch_parents(struct strand *s, const struct strand_meta *meta)
+{
+	size_t i;
+	for (i = 0; i < s->branches_nr; i++) {
+		const char *frag = strand_meta_fragment(meta, s->branches[i].name);
+		free(s->branches[i].parent);
+		s->branches[i].parent = frag ? strand_fragment_parent(frag) : NULL;
+	}
+}
+
+/* Order branch indices parent-before-child. */
+static void topo_order(const struct strand *s, size_t *order, size_t *n_out)
+{
+	size_t n = s->branches_nr, done = 0;
+	char *emitted = xcalloc(n, 1);
+
+	while (done < n) {
+		int progress = 0;
+		size_t i;
+		for (i = 0; i < n; i++) {
+			struct strand_branch *pb;
+			if (emitted[i])
+				continue;
+			if (s->branches[i].parent &&
+			    (pb = strand_find_branch((struct strand *)s,
+						     s->branches[i].parent)) &&
+			    !emitted[pb - s->branches])
+				continue;
+			order[done++] = i;
+			emitted[i] = 1;
+			progress = 1;
+		}
+		if (!progress) {
+			for (i = 0; i < n; i++)
+				if (!emitted[i]) {
+					order[done++] = i;
+					emitted[i] = 1;
+				}
+		}
+	}
+	*n_out = done;
+	free(emitted);
+}
+
+/* Content of `path` at a branch's parent (or `onto` for a root). */
+static void parent_version(struct repository *repo, const struct strand *s,
+			   const struct strand_branch *b, const char *path,
+			   const struct object_id *onto, struct strbuf *out)
+{
+	struct strand_branch *pb;
+	if (b->parent &&
+	    (pb = strand_find_branch((struct strand *)s, b->parent)))
+		read_path_at(repo, &pb->oid, path, out);
+	else
+		read_path_at(repo, onto, path, out);
+}
+
+/* 1 if branch `a` is an ancestor of branch `b` in the forest topology. */
+static int branch_is_ancestor(const struct strand *s, size_t a, size_t b)
+{
+	const char *p = s->branches[b].parent;
+	while (p) {
+		struct strand_branch *pb =
+			strand_find_branch((struct strand *)s, p);
+		if (!pb)
+			break;
+		if ((size_t)(pb - s->branches) == a)
+			return 1;
+		p = pb->parent;
+	}
+	return 0;
+}
+
+/* Did branch `i` change `path` versus its parent? */
+static int branch_touched(struct repository *repo, const struct strand *s,
+			  size_t i, const char *path,
+			  const struct object_id *onto)
+{
+	struct strbuf v = STRBUF_INIT, pv = STRBUF_INIT;
+	int touched;
+	read_path_at(repo, &s->branches[i].oid, path, &v);
+	parent_version(repo, s, &s->branches[i], path, onto, &pv);
+	touched = (v.len != pv.len) || memcmp(v.buf, pv.buf, v.len);
+	strbuf_release(&v);
+	strbuf_release(&pv);
+	return touched;
+}
+
+/* True when two independent branches edited `path` in parallel. */
+static int path_is_parallel(struct repository *repo, const struct strand *s,
+			    const char *path, const struct object_id *onto,
+			    const size_t *order, size_t n)
+{
+	size_t i, j;
+	for (i = 0; i < n; i++) {
+		if (!branch_touched(repo, s, order[i], path, onto))
+			continue;
+		for (j = i + 1; j < n; j++) {
+			if (!branch_touched(repo, s, order[j], path, onto))
+				continue;
+			if (!branch_is_ancestor(s, order[i], order[j]) &&
+			    !branch_is_ancestor(s, order[j], order[i]))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static void snapshot_path(struct repository *repo, const struct strand *s,
+			  const char *path, const struct object_id *onto,
+			  const size_t *order, size_t n, struct strbuf *out)
+{
+	size_t k;
+	strbuf_reset(out);
+	read_path_at(repo, onto, path, out);
+	for (k = 0; k < n; k++) {
+		size_t i = order[k];
+		struct strbuf v = STRBUF_INIT, pv = STRBUF_INIT;
+		read_path_at(repo, &s->branches[i].oid, path, &v);
+		parent_version(repo, s, &s->branches[i], path, onto, &pv);
+		if (v.len != pv.len || memcmp(v.buf, pv.buf, v.len)) {
+			strbuf_reset(out);
+			strbuf_addbuf(out, &v);
+		}
+		strbuf_release(&v);
+		strbuf_release(&pv);
+	}
+}
+
+/* Returns 1 on a clean merge, 0 on conflict. */
+static int replay_path(struct repository *repo, const struct strand *s,
+		       const char *path, const struct object_id *onto,
+		       const size_t *order, size_t n, struct strbuf *out)
+{
+	struct index_state idx = INDEX_STATE_INIT(repo);
+	struct ll_merge_options opts = LL_MERGE_OPTIONS_INIT;
+	struct strbuf acc = STRBUF_INIT;
+	size_t k;
+	int clean = 1;
+
+	read_path_at(repo, onto, path, &acc);
+	for (k = 0; k < n; k++) {
+		size_t i = order[k];
+		struct strbuf theirs = STRBUF_INIT, anc = STRBUF_INIT;
+		mmfile_t a, o, t;
+		mmbuffer_t res = { 0 };
+		enum ll_merge_result r;
+
+		read_path_at(repo, &s->branches[i].oid, path, &theirs);
+		parent_version(repo, s, &s->branches[i], path, onto, &anc);
+		a.ptr = anc.buf; a.size = anc.len;
+		o.ptr = acc.buf; o.size = acc.len;
+		t.ptr = theirs.buf; t.size = theirs.len;
+		r = ll_merge(&res, path, &a, "target", &o, "synthesis",
+			     &t, s->branches[i].name, &idx, &opts);
+		if (r != LL_MERGE_OK)
+			clean = 0;
+		strbuf_reset(&acc);
+		strbuf_add(&acc, res.ptr, res.size);
+		free(res.ptr);
+		strbuf_release(&theirs);
+		strbuf_release(&anc);
+	}
+	strbuf_reset(out);
+	strbuf_addbuf(out, &acc);
+	strbuf_release(&acc);
+	release_index(&idx);
+	return clean;
+}
+
+enum synth_method { SYNTH_SNAPSHOT, SYNTH_REPLAY, SYNTH_REGENERATE };
+
+static enum synth_method parse_method(const char *m)
+{
+	if (!strcmp(m, "snapshot"))
+		return SYNTH_SNAPSHOT;
+	if (!strcmp(m, "replay"))
+		return SYNTH_REPLAY;
+	if (!strcmp(m, "regenerate"))
+		return SYNTH_REGENERATE;
+	die(_("unknown synthesis method '%s'"), m);
+}
+
+/* Run strands.regenerateCommand for `path`; dies if unset. */
+static void regenerate_path(struct repository *repo, const char *id,
+			    const char *path, struct strbuf *out)
+{
+	struct child_process cp = CHILD_PROCESS_INIT;
+	char *cmd = NULL;
+
+	if (repo_config_get_string(repo, "strands.regeneratecommand", &cmd) ||
+	    !cmd || !*cmd)
+		die(_("no generator configured (set strands.regenerateCommand)"));
+
+	strvec_push(&cp.args, cmd);
+	strvec_pushf(&cp.env, "GIT_STRAND_ID=%s", id);
+	strvec_pushf(&cp.env, "GIT_STRAND_INTENT_PATH=%s", path);
+	cp.use_shell = 1;
+	if (capture_command(&cp, out, 0))
+		die(_("generator failed for intent '%s'"), path);
+	free(cmd);
+}
+
+/* Synthesise one intent path; dies (or returns 0) on an unresolved conflict. */
+static int synthesize_one(struct repository *repo, const struct strand *s,
+			  const struct strand_meta *meta, const char *path,
+			  enum synth_method method, const struct object_id *onto,
+			  const size_t *order, size_t n, struct strbuf *out)
+{
+	int present = 0;
+	size_t k;
+
+	if (method == SYNTH_REGENERATE) {
+		regenerate_path(repo, s->id, path, out);
+		return 1;
+	}
+
+	/* the path must exist somewhere in the forest */
+	if (!read_path_at(repo, onto, path, out))
+		present = 1;
+	strbuf_reset(out);
+	for (k = 0; k < n && !present; k++) {
+		struct strbuf v = STRBUF_INIT;
+		if (!read_path_at(repo, &s->branches[order[k]].oid, path, &v))
+			present = 1;
+		strbuf_release(&v);
+	}
+	if (!present)
+		die(_("intent path '%s' is absent from the forest"), path);
+	(void)meta;
+
+	if (method == SYNTH_REPLAY)
+		return replay_path(repo, s, path, onto, order, n, out);
+	snapshot_path(repo, s, path, onto, order, n, out);
+	return 1;
+}
+
+/* Resolve the intent paths to operate on into `paths`. */
+static void select_intent_paths(const struct strand_meta *meta,
+				const char *only, int all,
+				struct string_list *paths)
+{
+	size_t i;
+	if (only) {
+		string_list_append(paths, only);
+		return;
+	}
+	for (i = 0; i < meta->intents.nr; i++)
+		string_list_append(paths, meta->intents.items[i].string);
+	if (!paths->nr && !all)
+		die(_("the strand references no intents; use --path"));
+}
+
+static enum synth_method resolve_method(struct repository *repo,
+					const struct strand *s, const char *only,
+					const char *opt_method,
+					const struct object_id *onto,
+					const size_t *order, size_t n)
+{
+	if (opt_method)
+		return parse_method(opt_method);
+	/* default: replay when a path was edited in parallel, else snapshot */
+	if (only)
+		return path_is_parallel(repo, s, only, onto, order, n)
+			? SYNTH_REPLAY : SYNTH_SNAPSHOT;
+	return SYNTH_SNAPSHOT;
+}
+
+static int intent_synthesize(int argc, const char **argv, const char *prefix,
+			     struct repository *repo)
+{
+	const char *opt_strand = NULL, *opt_method = NULL, *opt_path = NULL;
+	const char *opt_onto = NULL;
+	int all = 0, write = 0;
+	struct option options[] = {
+		OPT_STRING(0, "method", &opt_method, N_("m"),
+			   N_("snapshot, replay, or regenerate")),
+		OPT_STRING(0, "path", &opt_path, N_("p"),
+			   N_("limit to one intent path")),
+		OPT_STRING(0, "onto", &opt_onto, N_("branch"),
+			   N_("base synthesis on this branch (default the target)")),
+		OPT_BOOL(0, "all", &all, N_("cover every referenced intent")),
+		OPT_BOOL(0, "write", &write, N_("store into the meta intents/")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct string_list paths = STRING_LIST_INIT_DUP;
+	struct object_id onto;
+	size_t *order, n = 0, i;
+	char *id;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+	fill_branch_parents(&s, &meta);
+	if (!s.target)
+		die(_("strand '%s' has no target"), id);
+	if (!branch_tip(repo, opt_onto ? opt_onto : s.target, &onto))
+		die(_("no branch named '%s'"), opt_onto ? opt_onto : s.target);
+
+	order = xcalloc(s.branches_nr ? s.branches_nr : 1, sizeof(*order));
+	topo_order(&s, order, &n);
+	select_intent_paths(&meta, opt_path, all, &paths);
+
+	for (i = 0; i < paths.nr; i++) {
+		const char *path = paths.items[i].string;
+		enum synth_method method = resolve_method(repo, &s, opt_path,
+							  opt_method, &onto,
+							  order, n);
+		struct strbuf content = STRBUF_INIT;
+		struct strbuf metapath = STRBUF_INIT;
+		int clean = synthesize_one(repo, &s, &meta, path, method, &onto,
+					  order, n, &content);
+		if (!clean) {
+			error(_("intent '%s' conflicts under replay"), path);
+			ret = 1;
+		}
+		if (write) {
+			strbuf_addf(&metapath, "intents/%s", path);
+			strand_meta_set_path(&meta, metapath.buf, content.buf);
+		} else {
+			fwrite(content.buf, 1, content.len, stdout);
+		}
+		strbuf_release(&content);
+		strbuf_release(&metapath);
+	}
+
+	if (write && !ret) {
+		struct object_id new_meta;
+		struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+		struct strbuf ref = STRBUF_INIT;
+		strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
+		strand_ref_meta(&ref, id);
+		strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
+		strand_plan_commit(repo, &plan, "strands: intent synthesize");
+		strand_plan_release(&plan);
+		strbuf_release(&ref);
+	}
+
+	free(order);
+	string_list_clear(&paths, 0);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return ret;
+}
+
+static int intent_show(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strbuf metapath = STRBUF_INIT;
+	const char *content;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands intent show takes one path"));
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	strbuf_addf(&metapath, "intents/%s", argv[0]);
+	content = strand_meta_get_path(&meta, metapath.buf);
+	if (!content)
+		die(_("no stored intent at '%s'"), argv[0]);
+	fputs(content, stdout);
+
+	strbuf_release(&metapath);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int intent_list(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	char *id;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	for (i = 0; i < meta.intents.nr; i++) {
+		const char *path = meta.intents.items[i].string;
+		struct strbuf metapath = STRBUF_INIT;
+		strbuf_addf(&metapath, "intents/%s", path);
+		printf("%s\t%s\n", strand_meta_has_path(&meta, metapath.buf) ?
+		       "stored" : "unsynthesized", path);
+		strbuf_release(&metapath);
+	}
+
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int intent_check(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	const char *opt_strand = NULL, *opt_method = NULL, *opt_path = NULL;
+	struct option options[] = {
+		OPT_STRING(0, "method", &opt_method, N_("m"),
+			   N_("snapshot, replay, or regenerate")),
+		OPT_STRING(0, "path", &opt_path, N_("p"),
+			   N_("limit to one intent path")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct string_list paths = STRING_LIST_INIT_DUP;
+	struct object_id onto;
+	size_t *order, n = 0, i;
+	char *id;
+	int ret = 0;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+	fill_branch_parents(&s, &meta);
+	if (!s.target || !branch_tip(repo, s.target, &onto))
+		die(_("strand '%s' has no resolvable target"), id);
+
+	order = xcalloc(s.branches_nr ? s.branches_nr : 1, sizeof(*order));
+	topo_order(&s, order, &n);
+	select_intent_paths(&meta, opt_path, 0, &paths);
+
+	for (i = 0; i < paths.nr; i++) {
+		const char *path = paths.items[i].string;
+		enum synth_method method = resolve_method(repo, &s, opt_path,
+							  opt_method, &onto,
+							  order, n);
+		struct strbuf content = STRBUF_INIT, metapath = STRBUF_INIT;
+		const char *stored;
+		synthesize_one(repo, &s, &meta, path, method, &onto, order, n,
+			       &content);
+		strbuf_addf(&metapath, "intents/%s", path);
+		stored = strand_meta_get_path(&meta, metapath.buf);
+		if (!stored || strcmp(stored, content.buf)) {
+			printf("drift\t%s\n", path);
+			ret = 1;
+		}
+		strbuf_release(&content);
+		strbuf_release(&metapath);
+	}
+
+	free(order);
+	string_list_clear(&paths, 0);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return ret;
+}
+
+static int subcmd_intent(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	parse_opt_subcommand_fn *fn = NULL;
+	struct option options[] = {
+		OPT_SUBCOMMAND("synthesize", &fn, intent_synthesize),
+		OPT_SUBCOMMAND("show", &fn, intent_show),
+		OPT_SUBCOMMAND("list", &fn, intent_list),
+		OPT_SUBCOMMAND("check", &fn, intent_check),
+		OPT_END()
+	};
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	return fn(argc, argv, prefix, repo);
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
@@ -1638,6 +2174,7 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("fetch", &fn, subcmd_fetch),
 		OPT_SUBCOMMAND("materialize", &fn, subcmd_materialize),
 		OPT_SUBCOMMAND("archive", &fn, subcmd_archive),
+		OPT_SUBCOMMAND("intent", &fn, subcmd_intent),
 		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_END()

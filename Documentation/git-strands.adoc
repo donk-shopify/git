@@ -17,6 +17,7 @@ SYNOPSIS
 (EXPERIMENTAL!) 'git strands rm' [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]
 (EXPERIMENTAL!) 'git strands materialize' [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]
 (EXPERIMENTAL!) 'git strands archive' [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]
+(EXPERIMENTAL!) 'git strands intent' (synthesize|show|list|check) [<args>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
 (EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
 (EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
@@ -86,6 +87,23 @@ archive [<id>]::
 	`--status` records `merged` or `abandoned`; `--delete-forest` deletes
 	the live forest afterward (refused for an unmerged, non-abandoned
 	strand); `--push` publishes the meta-branch.
+
+intent synthesize [--method <m>]::
+	Reconcile the intent edits scattered across the forest into the strand's
+	intents by `snapshot` (newest touching branch), `replay` (three-way
+	merge, surfacing conflicts), or `regenerate` (an external generator).
+	`--write` stores the result into the meta `intents/`, else it prints.
+	`--path`/`--all`/`--onto` scope it.
+
+intent show <path>::
+	Print a stored intent.
+
+intent list::
+	Enumerate the strand's intent paths and their status.
+
+intent check [--path <p>] [--method <m>]::
+	Re-synthesise and exit non-zero when the result differs from the stored
+	intent.
 
 push [<branch>...]::
 	Publish the caller's `heads/<branch>` mirror(s) to the remote (default
