@@ -278,4 +278,29 @@ void strand_message_format(struct repository *repo, const char *strand_id,
  */
 void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out);
 
+/*
+ * Tool mode: compute the deterministic strand-commit from the forest and the
+ * loaded meta payload.  Its parents are the forest branch tips in sorted,
+ * deduplicated order; its tree is the meta tree plus a projected
+ * conversation.mbox; its committer identity is fixed and its date is derived
+ * solely from the forest, so identical forests yield byte-identical commits.
+ * `sign_keyid` (NULL for unsigned) signs the commit.  Returns 0.
+ */
+int strand_materialize(struct repository *repo, const struct strand *s,
+		       const struct strand_meta *m, const char *sign_keyid,
+		       struct object_id *out);
+
+/*
+ * Archive mode: write the terminal archive record for the strand into the
+ * meta-branch tree at for/<target>/<id>/ (strand.toml, conversation.mbox,
+ * intents/, STATUS, and by default branches.bundle), unioning with any other
+ * archived strands, and return the new meta-branch commit in `out_commit`.
+ * `have_parent`/`parent` give the meta-branch's current tip, if any.
+ */
+void strand_archive(struct repository *repo, const struct strand *s,
+		    const struct strand_meta *m, const char *status,
+		    int with_bundle, int have_parent,
+		    const struct object_id *parent,
+		    struct object_id *out_commit);
+
 #endif /* STRAND_H */

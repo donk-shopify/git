@@ -14,7 +14,9 @@ SYNOPSIS
                 [--remote <name>] [--dry-run]
 (EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
-(EXPERIMENTAL!) 'git strands rm' [<id>] [--force] [--dry-run]
+(EXPERIMENTAL!) 'git strands rm' [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]
+(EXPERIMENTAL!) 'git strands materialize' [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]
+(EXPERIMENTAL!) 'git strands archive' [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]
 (EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
 (EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
 (EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
@@ -68,7 +70,22 @@ retarget --to <branch>::
 
 rm [<id>]::
 	Delete every ref under a strand. Refuses unmerged branches without
-	`--force`.
+	`--force`. `--archive-first` archives the strand first; `--remote` also
+	deletes it on that remote.
+
+materialize [<id>]::
+	Recompute the tool-mode strand-commit from the forest and write it to
+	`--ref` (default `refs/strands/for/<target>/<id>`). The result is a pure
+	function of the forest, so re-running on an unchanged forest is a no-op.
+	`--sign` signs it, `--tag` also writes a tag, `--push` publishes it, and
+	`--check` writes nothing and exits non-zero when the handle is stale.
+
+archive [<id>]::
+	Write the terminal archive record onto the meta-branch (`--branch`,
+	default `refs/meta/strands`) with, by default, a `branches.bundle`.
+	`--status` records `merged` or `abandoned`; `--delete-forest` deletes
+	the live forest afterward (refused for an unmerged, non-abandoned
+	strand); `--push` publishes the meta-branch.
 
 push [<branch>...]::
 	Publish the caller's `heads/<branch>` mirror(s) to the remote (default

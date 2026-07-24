@@ -16,6 +16,11 @@
 #include "wrapper.h"
 #include "read-cache-ll.h"
 #include "tree.h"
+#include "oidset.h"
+#include "bundle.h"
+#include "strvec.h"
+#include "path.h"
+#include "pathspec.h"
 
 void strand_init(struct strand *s)
 {
@@ -1032,4 +1037,254 @@ void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out)
 		strbuf_addch(out, '\n');
 		free(email_owned);
 	}
+}
+
+/* --- Tool mode and archive mode: deterministic derivations ------------- */
+
+/* Fixed committer identity plus a forest-derived date -> a stable ident. */
+static char *forest_ident(const struct strand *s, timestamp_t *out_date)
+{
+	timestamp_t date = 0;
+	size_t i;
+
+	for (i = 0; i < s->branches_nr; i++) {
+		struct commit *c = lookup_commit(s->repo, &s->branches[i].oid);
+		if (c && !repo_parse_commit(s->repo, c) && c->date > date)
+			date = c->date;
+	}
+	if (out_date)
+		*out_date = date;
+	return xstrfmt("git strands <strands@localhost> %"PRItime" +0000", date);
+}
+
+/* Build the tool/archive payload tree: strand.toml, every meta entry, and a
+ * projected conversation.mbox.  When `prefix` is non-NULL every path is placed
+ * under it (used by the archive record); `status`/`bundle` add the archive-only
+ * STATUS and branches.bundle blobs. */
+static void build_payload_index(struct repository *repo,
+				const struct strand_meta *m, const char *prefix,
+				const char *status, const struct strbuf *bundle,
+				struct index_state *istate)
+{
+	struct strbuf manifest = STRBUF_INIT, mbox = STRBUF_INIT, path = STRBUF_INIT;
+	struct strand_messages msgs = STRAND_MESSAGES_INIT;
+	size_t i;
+
+#define PAYLOAD_PATH(name) \
+	(strbuf_reset(&path), \
+	 prefix ? strbuf_addf(&path, "%s%s", prefix, (name)) \
+		: strbuf_addstr(&path, (name)), path.buf)
+
+	strand_manifest_write(&manifest, m->id, m->name, &m->intents);
+	index_add_blob(repo, istate, PAYLOAD_PATH("strand.toml"),
+		       manifest.buf, manifest.len);
+
+	/*
+	 * The archive record is a curated subset (no branches/ or per-message
+	 * conversation/ fanout); the tool tree keeps the whole meta payload.
+	 */
+	for (i = 0; i < m->entries.nr; i++) {
+		const char *p = m->entries.items[i].string;
+		const char *content = m->entries.items[i].util;
+		if (prefix && !starts_with(p, "intents/"))
+			continue;
+		index_add_blob(repo, istate, PAYLOAD_PATH(p),
+			       content, strlen(content));
+	}
+
+	strand_messages_collect(m, &msgs);
+	strand_messages_thread_sort(&msgs);
+	strand_mbox_write(&msgs, &mbox);
+	index_add_blob(repo, istate, PAYLOAD_PATH("conversation.mbox"),
+		       mbox.buf, mbox.len);
+
+	if (status)
+		index_add_blob(repo, istate, PAYLOAD_PATH("STATUS"),
+			       status, strlen(status));
+	if (bundle)
+		index_add_blob(repo, istate, PAYLOAD_PATH("branches.bundle"),
+			       bundle->buf, bundle->len);
+
+#undef PAYLOAD_PATH
+	strand_messages_release(&msgs);
+	strbuf_release(&manifest);
+	strbuf_release(&mbox);
+	strbuf_release(&path);
+}
+
+static int strand_branch_name_cmp(const void *a, const void *b)
+{
+	const struct strand_branch *x = a, *y = b;
+	return strcmp(x->name, y->name);
+}
+
+int strand_materialize(struct repository *repo, const struct strand *s,
+		       const struct strand_meta *m, const char *sign_keyid,
+		       struct object_id *out)
+{
+	struct index_state istate = INDEX_STATE_INIT(repo);
+	struct strand_branch *sorted;
+	struct commit **uniq;
+	struct oidset seen = OIDSET_INIT;
+	struct commit_list *parents = NULL;
+	struct tree *tree;
+	struct strbuf msg = STRBUF_INIT;
+	timestamp_t date = 0;
+	char *ident;
+	size_t i, n = s->branches_nr, un = 0;
+	int ret;
+
+	build_payload_index(repo, m, NULL, NULL, NULL, &istate);
+	tree = write_in_core_index_as_tree(repo, &istate);
+	if (!tree)
+		die(_("unable to write the strand tool tree"));
+
+	/* parents: branch tips in sorted, deduplicated order */
+	ALLOC_ARRAY(sorted, n);
+	COPY_ARRAY(sorted, s->branches, n);
+	QSORT(sorted, n, strand_branch_name_cmp);
+	ALLOC_ARRAY(uniq, n);
+	for (i = 0; i < n; i++) {
+		struct commit *c = lookup_commit(repo, &sorted[i].oid);
+		if (!c || repo_parse_commit(repo, c))
+			die(_("unable to read branch tip for '%s'"),
+			    sorted[i].name);
+		if (oidset_insert(&seen, &sorted[i].oid))
+			continue;
+		uniq[un++] = c;
+	}
+	for (i = un; i-- > 0;)
+		commit_list_insert(uniq[i], &parents);
+
+	ident = forest_ident(s, &date);
+	strbuf_addf(&msg, "strand %s\n", m->id);
+	ret = commit_tree_extended(msg.buf, msg.len, &tree->object.oid, parents,
+				   out, ident, ident, sign_keyid, NULL);
+	if (ret)
+		die(_("unable to write the strand-commit"));
+
+	commit_list_free(parents);
+	oidset_clear(&seen);
+	strbuf_release(&msg);
+	release_index(&istate);
+	free(sorted);
+	free(uniq);
+	free(ident);
+	return 0;
+}
+
+/* Copy every blob of an existing meta-branch tree into `istate`, skipping any
+ * path under `skip` (the record we are about to rewrite). */
+struct copy_ctx {
+	struct repository *repo;
+	struct index_state *istate;
+	const char *skip;
+};
+
+static int copy_tree_entry(const struct object_id *oid, struct strbuf *base,
+			   const char *pathname, unsigned int mode, void *data)
+{
+	struct copy_ctx *ctx = data;
+	struct strbuf full = STRBUF_INIT;
+	struct cache_entry *ce;
+
+	if (S_ISDIR(mode))
+		return READ_TREE_RECURSIVE;
+	strbuf_addbuf(&full, base);
+	strbuf_addstr(&full, pathname);
+	if (ctx->skip && starts_with(full.buf, ctx->skip)) {
+		strbuf_release(&full);
+		return 0;
+	}
+	ce = make_cache_entry(ctx->istate, mode, oid, full.buf, 0, 0);
+	if (!ce || add_index_entry(ctx->istate, ce,
+				   ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE))
+		die(_("unable to carry forward archived record '%s'"), full.buf);
+	strbuf_release(&full);
+	return 0;
+}
+
+/* Bundle every branch tip and its history into `out`. */
+static void write_branches_bundle(struct repository *repo, const struct strand *s,
+				  struct strbuf *out)
+{
+	struct strvec args = STRVEC_INIT;
+	struct strvec pack_opts = STRVEC_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	char *path;
+	int fd;
+	size_t i;
+
+	strvec_push(&args, "strands"); /* argv[0] is skipped by setup_revisions */
+	for (i = 0; i < s->branches_nr; i++) {
+		strbuf_reset(&ref);
+		strand_ref_head(&ref, s->id, s->branches[i].name);
+		strvec_push(&args, ref.buf);
+	}
+
+	path = repo_git_path(repo, "strand-bundle-XXXXXX");
+	fd = git_mkstemp_mode(path, 0600);
+	if (fd < 0)
+		die_errno(_("unable to create a temporary bundle"));
+	close(fd);
+	if (create_bundle(repo, path, args.nr, args.v, &pack_opts, -1))
+		die(_("unable to bundle the strand branches"));
+	if (strbuf_read_file(out, path, 0) < 0)
+		die_errno(_("unable to read the strand bundle"));
+	unlink(path);
+
+	free(path);
+	strbuf_release(&ref);
+	strvec_clear(&args);
+	strvec_clear(&pack_opts);
+}
+
+void strand_archive(struct repository *repo, const struct strand *s,
+		    const struct strand_meta *m, const char *status,
+		    int with_bundle, int have_parent,
+		    const struct object_id *parent, struct object_id *out_commit)
+{
+	struct index_state istate = INDEX_STATE_INIT(repo);
+	struct strbuf prefix = STRBUF_INIT, statusbuf = STRBUF_INIT;
+	struct strbuf bundle = STRBUF_INIT;
+	struct commit_list *parents = NULL;
+	struct tree *tree;
+	char *ident;
+
+	strbuf_addf(&prefix, "for/%s/%s/", s->target ? s->target : "", m->id);
+
+	if (have_parent) {
+		struct commit *pc = lookup_commit(repo, parent);
+		struct copy_ctx ctx = { repo, &istate, prefix.buf };
+		struct pathspec ps;
+		if (!pc || repo_parse_commit(repo, pc))
+			die(_("unable to read the meta-branch tip"));
+		memset(&ps, 0, sizeof(ps));
+		read_tree(repo, repo_get_commit_tree(repo, pc), &ps,
+			  copy_tree_entry, &ctx);
+		commit_list_insert(pc, &parents);
+	}
+
+	strbuf_addf(&statusbuf, "%s\n", status ? status : "merged");
+	if (with_bundle)
+		write_branches_bundle(repo, s, &bundle);
+	build_payload_index(repo, m, prefix.buf, statusbuf.buf,
+			    with_bundle ? &bundle : NULL, &istate);
+
+	tree = write_in_core_index_as_tree(repo, &istate);
+	if (!tree)
+		die(_("unable to write the archive tree"));
+
+	ident = forest_ident(s, NULL);
+	if (commit_tree_extended("strand archive\n", strlen("strand archive\n"),
+				 &tree->object.oid, parents, out_commit,
+				 ident, ident, NULL, NULL))
+		die(_("unable to write the archive commit"));
+
+	commit_list_free(parents);
+	strbuf_release(&prefix);
+	strbuf_release(&statusbuf);
+	strbuf_release(&bundle);
+	release_index(&istate);
+	free(ident);
 }

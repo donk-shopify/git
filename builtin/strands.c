@@ -6,6 +6,7 @@
 #include "config.h"
 #include "date.h"
 #include "gettext.h"
+#include "hex.h"
 #include "ident.h"
 #include "parse-options.h"
 #include "refs.h"
@@ -24,7 +25,9 @@ static const char * const strands_usage[] = {
 	   "                [--remote <name>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands rm [<id>] [--force] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands rm [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands materialize [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]"),
+	N_("(EXPERIMENTAL!) git strands archive [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]"),
 	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
@@ -709,13 +712,17 @@ static int collect_delete_cb(const struct reference *ref, void *cb_data)
 static int subcmd_rm(int argc, const char **argv, const char *prefix,
 		     struct repository *repo)
 {
-	const char *opt_strand = NULL;
-	int force = 0, dry_run = 0;
+	const char *opt_strand = NULL, *opt_remote = NULL;
+	int force = 0, dry_run = 0, archive_first = 0;
 	struct option options[] = {
 		OPT_STRING(0, "strand", &opt_strand, N_("id"),
 			   N_("strand to act on")),
 		OPT_BOOL('f', "force", &force,
 			 N_("delete even if branches are unmerged")),
+		OPT_BOOL(0, "archive-first", &archive_first,
+			 N_("archive the strand before deleting it")),
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("also delete the strand on this remote")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -752,15 +759,44 @@ static int subcmd_rm(int argc, const char **argv, const char *prefix,
 		}
 	}
 
+	if (archive_first && !dry_run) {
+		struct strand_meta meta = STRAND_META_INIT;
+		struct strand_ref_plan mp = STRAND_REF_PLAN_INIT;
+		struct object_id commit, parent;
+		int have_parent;
+		load_meta_or_die(repo, &s, &meta);
+		have_parent = !!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+							"refs/meta/strands",
+							RESOLVE_REF_READING,
+							&parent, NULL);
+		strand_archive(repo, &s, &meta, force ? "abandoned" : "merged", 1,
+			       have_parent, &parent, &commit);
+		if (have_parent)
+			strand_plan_update(&mp, "refs/meta/strands", &commit,
+					   &parent);
+		else
+			strand_plan_create(&mp, "refs/meta/strands", &commit);
+		strand_plan_commit(repo, &mp, "strands: rm --archive-first");
+		strand_plan_release(&mp);
+		strand_meta_release(&meta);
+	}
+
 	strbuf_addf(&prefix_buf, "%s%s/", STRAND_REF_PREFIX, id);
 	iter.prefix = prefix_buf.buf;
 	refs_for_each_ref_ext(get_main_ref_store(repo), collect_delete_cb, &cd,
 			      &iter);
 
-	if (dry_run)
+	if (dry_run) {
 		strand_plan_print(&plan);
-	else
+	} else {
 		strand_plan_commit(repo, &plan, "strands: rm");
+		if (opt_remote) {
+			struct refspec rs = REFSPEC_INIT_PUSH;
+			refspec_appendf(&rs, ":refs/strands/%s/*", id);
+			transport_push_namespace(repo, opt_remote, &rs);
+			refspec_clear(&rs);
+		}
+	}
 
 	strand_plan_release(&plan);
 	strbuf_release(&prefix_buf);
@@ -1329,6 +1365,236 @@ done:
 	return 0;
 }
 
+/* Default tool-mode handle ref for a strand. */
+static void default_handle_ref(struct strbuf *sb, const struct strand *s)
+{
+	strbuf_addf(sb, "refs/strands/for/%s/%s", s->target ? s->target : "",
+		    s->id);
+}
+
+/* Die unless the forest is self-consistent enough to derive from. */
+static void assert_forest_consistent(const struct strand *s,
+				     const struct strand_meta *meta)
+{
+	size_t i;
+
+	if (!s->target)
+		die(_("strand '%s' has no target (missing for/<target>)"),
+		    s->id);
+	for (i = 0; i < s->branches_nr; i++)
+		if (!strand_meta_fragment(meta, s->branches[i].name))
+			die(_("branch '%s' has no manifest fragment"),
+			    s->branches[i].name);
+}
+
+static int subcmd_materialize(int argc, const char **argv, const char *prefix,
+			      struct repository *repo)
+{
+	const char *opt_strand = NULL, *opt_ref = NULL, *opt_tag = NULL;
+	const char *opt_sign = NULL, *opt_remote = NULL;
+	int check = 0, do_push = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_STRING(0, "ref", &opt_ref, N_("refname"),
+			   N_("write the handle to this ref")),
+		{ .type = OPTION_STRING, .long_name = "sign",
+		  .value = &opt_sign, .argh = N_("keyid"),
+		  .help = N_("GPG-sign the strand-commit"),
+		  .flags = PARSE_OPT_OPTARG, .defval = (intptr_t)"" },
+		OPT_STRING(0, "tag", &opt_tag, N_("name"),
+			   N_("also write a tag pointing at the handle")),
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("remote for --push")),
+		OPT_BOOL(0, "push", &do_push, N_("publish the handle")),
+		OPT_BOOL(0, "check", &check,
+			 N_("exit non-zero if the handle is stale; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	struct object_id commit, cur;
+	int have_cur, stale = 0;
+	const char *positional;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	positional = argc ? argv[0] : NULL;
+
+	id = resolve_strand(repo, positional, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+	assert_forest_consistent(&s, &meta);
+
+	strand_materialize(repo, &s, &meta, opt_sign, &commit);
+
+	if (opt_ref)
+		strbuf_addstr(&ref, opt_ref);
+	else
+		default_handle_ref(&ref, &s);
+
+	have_cur = !!refs_resolve_ref_unsafe(get_main_ref_store(repo), ref.buf,
+					     RESOLVE_REF_READING, &cur, NULL);
+	stale = !have_cur || !oideq(&cur, &commit);
+
+	if (check) {
+		printf("%s\n", oid_to_hex(&commit));
+		strbuf_release(&ref);
+		strand_meta_release(&meta);
+		strand_release(&s);
+		free(id);
+		return stale ? 1 : 0;
+	}
+
+	if (stale) {
+		if (have_cur)
+			strand_plan_update(&plan, ref.buf, &commit, &cur);
+		else
+			strand_plan_create(&plan, ref.buf, &commit);
+	}
+	if (opt_tag) {
+		struct strbuf tag = STRBUF_INIT;
+		struct object_id tagcur;
+		int have_tag;
+		strbuf_addf(&tag, "refs/tags/%s", opt_tag);
+		have_tag = !!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+						     tag.buf, RESOLVE_REF_READING,
+						     &tagcur, NULL);
+		if (have_tag) {
+			if (!oideq(&tagcur, &commit))
+				strand_plan_update(&plan, tag.buf, &commit,
+						   &tagcur);
+		} else {
+			strand_plan_create(&plan, tag.buf, &commit);
+		}
+		strbuf_release(&tag);
+	}
+	if (plan.nr)
+		strand_plan_commit(repo, &plan, "strands: materialize");
+
+	if (do_push) {
+		struct refspec rs = REFSPEC_INIT_PUSH;
+		refspec_appendf(&rs, "+%s:%s", ref.buf, ref.buf);
+		if (opt_tag)
+			refspec_appendf(&rs, "+refs/tags/%s:refs/tags/%s",
+					opt_tag, opt_tag);
+		transport_push_namespace(repo, opt_remote, &rs);
+		refspec_clear(&rs);
+	}
+
+	printf("%s\n", oid_to_hex(&commit));
+
+	strand_plan_release(&plan);
+	strbuf_release(&ref);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int subcmd_archive(int argc, const char **argv, const char *prefix,
+			  struct repository *repo)
+{
+	const char *opt_strand = NULL, *opt_branch = NULL, *opt_status = NULL;
+	const char *opt_remote = NULL;
+	int no_bundle = 0, delete_forest = 0, do_push = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_STRING(0, "branch", &opt_branch, N_("branch"),
+			   N_("meta-branch to write to (default refs/meta/strands)")),
+		OPT_STRING(0, "status", &opt_status, N_("state"),
+			   N_("record merged or abandoned")),
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("remote for --push")),
+		OPT_BOOL(0, "no-bundle", &no_bundle,
+			 N_("omit the branches bundle")),
+		OPT_BOOL(0, "delete-forest", &delete_forest,
+			 N_("delete the live forest after archiving")),
+		OPT_BOOL(0, "push", &do_push, N_("publish the meta-branch")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	const char *meta_branch, *status;
+	struct object_id commit, parent;
+	int have_parent;
+	const char *positional;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	positional = argc ? argv[0] : NULL;
+
+	id = resolve_strand(repo, positional, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	meta_branch = opt_branch ? opt_branch : "refs/meta/strands";
+	status = opt_status ? opt_status : "merged";
+
+	if (delete_forest && strcmp(status, "abandoned") && s.target) {
+		struct object_id tt;
+		if (branch_tip(repo, s.target, &tt)) {
+			struct strbuf unmerged = STRBUF_INIT;
+			size_t i;
+			for (i = 0; i < s.branches_nr; i++)
+				if (!strand_branch_merged(repo, &s.branches[i].oid,
+							  &tt))
+					strbuf_addf(&unmerged, "%s%s",
+						    unmerged.len ? ", " : "",
+						    s.branches[i].name);
+			if (unmerged.len)
+				die(_("strand '%s' has unmerged branches (%s); "
+				      "use --status abandoned"), id, unmerged.buf);
+			strbuf_release(&unmerged);
+		}
+	}
+
+	have_parent = !!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+						meta_branch, RESOLVE_REF_READING,
+						&parent, NULL);
+	strand_archive(repo, &s, &meta, status, !no_bundle, have_parent,
+		       &parent, &commit);
+
+	if (have_parent)
+		strand_plan_update(&plan, meta_branch, &commit, &parent);
+	else
+		strand_plan_create(&plan, meta_branch, &commit);
+	strand_plan_commit(repo, &plan, "strands: archive");
+
+	if (delete_forest) {
+		struct strand_ref_plan dp = STRAND_REF_PLAN_INIT;
+		struct collect_delete cd = { .plan = &dp };
+		struct refs_for_each_ref_options iter = { 0 };
+		struct strbuf pfx = STRBUF_INIT;
+		strbuf_addf(&pfx, "%s%s/", STRAND_REF_PREFIX, id);
+		iter.prefix = pfx.buf;
+		refs_for_each_ref_ext(get_main_ref_store(repo), collect_delete_cb,
+				      &cd, &iter);
+		strand_plan_commit(repo, &dp, "strands: archive --delete-forest");
+		strand_plan_release(&dp);
+		strbuf_release(&pfx);
+	}
+
+	if (do_push) {
+		struct refspec rs = REFSPEC_INIT_PUSH;
+		refspec_appendf(&rs, "+%s:%s", meta_branch, meta_branch);
+		transport_push_namespace(repo, opt_remote, &rs);
+		refspec_clear(&rs);
+	}
+
+	printf("%s\n", oid_to_hex(&commit));
+
+	strand_plan_release(&plan);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
@@ -1370,6 +1636,8 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("rm", &fn, subcmd_rm),
 		OPT_SUBCOMMAND("push", &fn, subcmd_push),
 		OPT_SUBCOMMAND("fetch", &fn, subcmd_fetch),
+		OPT_SUBCOMMAND("materialize", &fn, subcmd_materialize),
+		OPT_SUBCOMMAND("archive", &fn, subcmd_archive),
 		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_END()
