@@ -40,6 +40,20 @@ test_expect_success 'new accepts a branch-name-legal id' '
 	test_grep "valid.id" out
 '
 
+test_expect_success 'commit-writing subcommands read identity from config' '
+	test_when_finished "git update-ref -d refs/strands/cfgid/meta 2>/dev/null; \
+		git for-each-ref --format=\"%(refname)\" refs/strands/cfgid/ | \
+		while read r; do git update-ref -d \$r; done" &&
+	(
+		sane_unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL &&
+		sane_unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL &&
+		git -c user.name="Cfg User" -c user.email="cfg@example.com" \
+			strands new cfgid --target main --branch feature >/dev/null
+	) &&
+	git cat-file commit refs/strands/cfgid/meta >meta.commit &&
+	test_grep "cfg@example.com" meta.commit
+'
+
 test_expect_success 'new creates exactly the three forest refs' '
 	git for-each-ref --format="%(refname)" "refs/strands/valid.id/" >refs &&
 	cat >expect <<-\EOF &&

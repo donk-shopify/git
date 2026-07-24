@@ -2630,6 +2630,14 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_END()
 	};
 
+	/*
+	 * Load the default config so the ident subsystem learns user.name /
+	 * user.email before any subcommand writes a commit.  Without this the
+	 * commit-writing paths (new, talk say, materialize, ...) fall back to
+	 * the auto-detected user@host identity and fail strict ident checks.
+	 */
+	repo_config(repo, git_default_config, NULL);
+
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
 
 	return fn(argc, argv, prefix, repo);
