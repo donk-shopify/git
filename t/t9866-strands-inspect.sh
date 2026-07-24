@@ -33,6 +33,12 @@ test_expect_success 'list enumerates strands and is read-only' '
 	test_cmp out out2
 '
 
+test_expect_success 'ls is an alias for list' '
+	git strands list >expect &&
+	git strands ls >actual &&
+	test_cmp expect actual
+'
+
 test_expect_success 'list --target filters by merges-to target' '
 	git strands list --target release >out &&
 	test_grep beta out &&

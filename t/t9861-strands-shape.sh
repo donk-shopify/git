@@ -63,6 +63,12 @@ test_expect_success 'branch list --tree indents children under their parent' '
 	test_grep "  sub" tree.out
 '
 
+test_expect_success 'branch ls is an alias for branch list' '
+	git strands branch list s >expect &&
+	git strands branch ls s >actual &&
+	test_cmp expect actual
+'
+
 test_expect_success 'reparent rewrites only the target fragment' '
 	git cat-file -p refs/strands/s/meta^{tree}:branches/topic >topic.before &&
 	git strands branch reparent s sub --onto topic &&

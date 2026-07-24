@@ -637,6 +637,7 @@ static int subcmd_branch(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("rm", &fn, branch_rm),
 		OPT_SUBCOMMAND("reparent", &fn, branch_reparent),
 		OPT_SUBCOMMAND("list", &fn, branch_list),
+		OPT_SUBCOMMAND_F("ls", &fn, branch_list, PARSE_OPT_NOCOMPLETE),
 		OPT_END()
 	};
 
@@ -2623,6 +2624,7 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("intent", &fn, subcmd_intent),
 		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
 		OPT_SUBCOMMAND("list", &fn, subcmd_list),
+		OPT_SUBCOMMAND_F("ls", &fn, subcmd_list, PARSE_OPT_NOCOMPLETE),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_SUBCOMMAND("status", &fn, subcmd_status),
 		OPT_END()

@@ -84,7 +84,8 @@ branch reparent <strand-id> [<branch>] --onto <parent>::
 	Repoint a forest branch's parent, refusing changes that form a cycle.
 
 branch list <strand-id> [--tree]::
-	List the forest branches, optionally as a parent/child tree.
+	List the forest branches, optionally as a parent/child tree. `branch ls`
+	is an alias.
 
 retarget <strand-id> --to <branch>::
 	Repoint the merges-to target, rewriting only the `for/` marker ref.
@@ -127,7 +128,8 @@ intent check <strand-id> [--path <p>] [--method <m>]::
 
 list::
 	Enumerate strands. `--target`/`--mine`/`--status`/`--archived` filter and
-	`--format` is `oneline`, `table` (default), or `json`. Read-only.
+	`--format` is `oneline`, `table` (default), or `json`. Read-only. `ls` is
+	an alias.
 
 show <strand-id>::
 	Print a strand's target, topology (`--tree`), per-branch merge state
