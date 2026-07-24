@@ -8,6 +8,8 @@
 #include "object.h"
 #include "odb.h"
 #include "commit.h"
+#include "commit-reach.h"
+#include "tree-walk.h"
 #include "cache-tree.h"
 #include "read-cache-ll.h"
 #include "tree.h"
@@ -457,4 +459,176 @@ void strand_write_meta(struct repository *repo,
 	strbuf_release(&manifest);
 	strbuf_release(&path);
 	release_index(&istate);
+}
+
+void strand_meta_init(struct strand_meta *m)
+{
+	struct strand_meta blank = STRAND_META_INIT;
+	memcpy(m, &blank, sizeof(*m));
+}
+
+void strand_meta_release(struct strand_meta *m)
+{
+	if (!m)
+		return;
+	free(m->id);
+	free(m->name);
+	string_list_clear(&m->intents, 0);
+	string_list_clear(&m->fragments, 1); /* frees util (fragment content) */
+	strand_meta_init(m);
+}
+
+/* Read the blob at `path` in the tree of commit `commit_oid` into `out`. */
+static int read_commit_blob(struct repository *repo,
+			    const struct object_id *commit_oid,
+			    const char *path, struct strbuf *out)
+{
+	struct commit *c = lookup_commit(repo, commit_oid);
+	struct object_id blob;
+	unsigned short mode;
+	enum object_type type;
+	void *buf;
+	size_t size;
+
+	if (!c || repo_parse_commit(repo, c))
+		return -1;
+	if (get_tree_entry(repo, get_commit_tree_oid(c), path, &blob, &mode))
+		return -1;
+	buf = odb_read_object(repo->objects, &blob, &type, &size);
+	if (!buf || type != OBJ_BLOB) {
+		free(buf);
+		return -1;
+	}
+	strbuf_add(out, buf, size);
+	free(buf);
+	return 0;
+}
+
+static void manifest_parse(const char *buf, char **name,
+			   struct string_list *intents)
+{
+	struct string_list lines = STRING_LIST_INIT_DUP;
+	int in_intents = 0;
+	size_t i;
+
+	string_list_split(&lines, buf, "\n", -1);
+	for (i = 0; i < lines.nr; i++) {
+		const char *line = lines.items[i].string;
+		const char *v;
+
+		if (in_intents) {
+			const char *q1;
+			if (line[0] == ']') {
+				in_intents = 0;
+				continue;
+			}
+			q1 = strchr(line, '"');
+			if (q1) {
+				const char *q2 = strchr(q1 + 1, '"');
+				if (q2 && intents)
+					string_list_append_nodup(intents,
+						xstrndup(q1 + 1, q2 - q1 - 1));
+			}
+		} else if (skip_prefix(line, "name = \"", &v)) {
+			const char *q2 = strchr(v, '"');
+			if (q2 && name && !*name)
+				*name = xstrndup(v, q2 - v);
+		} else if (starts_with(line, "intents = [")) {
+			in_intents = 1;
+		}
+	}
+	string_list_clear(&lines, 0);
+}
+
+int strand_meta_load(struct repository *repo, const struct strand *s,
+		     struct strand_meta *out)
+{
+	struct strbuf blob = STRBUF_INIT;
+	struct strbuf path = STRBUF_INIT;
+	size_t i;
+
+	if (!s->have_meta)
+		return -1;
+
+	strand_meta_init(out);
+	out->id = xstrdup(s->id);
+
+	if (!read_commit_blob(repo, &s->meta_oid, "strand.toml", &blob))
+		manifest_parse(blob.buf, &out->name, &out->intents);
+
+	for (i = 0; i < s->branches_nr; i++) {
+		const char *branch = s->branches[i].name;
+		strbuf_reset(&blob);
+		strbuf_reset(&path);
+		strbuf_addf(&path, "branches/%s", branch);
+		if (!read_commit_blob(repo, &s->meta_oid, path.buf, &blob))
+			string_list_insert(&out->fragments, branch)->util =
+				xstrdup(blob.buf);
+	}
+
+	strbuf_release(&blob);
+	strbuf_release(&path);
+	return 0;
+}
+
+void strand_meta_set_fragment(struct strand_meta *m, const char *branch,
+			      const char *content)
+{
+	struct string_list_item *it = string_list_lookup(&m->fragments, branch);
+
+	if (it) {
+		free(it->util);
+		it->util = xstrdup(content);
+	} else {
+		string_list_insert(&m->fragments, branch)->util = xstrdup(content);
+	}
+}
+
+int strand_meta_remove_fragment(struct strand_meta *m, const char *branch)
+{
+	if (!string_list_lookup(&m->fragments, branch))
+		return 0;
+	string_list_remove(&m->fragments, branch, 1);
+	return 1;
+}
+
+void strand_meta_write(struct repository *repo, const struct strand_meta *m,
+		       const struct object_id *parent_meta,
+		       struct object_id *out_meta)
+{
+	strand_write_meta(repo, m->id, m->name, &m->intents, &m->fragments,
+			  parent_meta, out_meta);
+}
+
+char *strand_fragment_parent(const char *content)
+{
+	struct string_list lines = STRING_LIST_INIT_DUP;
+	char *parent = NULL;
+	size_t i;
+
+	string_list_split(&lines, content, "\n", -1);
+	for (i = 0; i < lines.nr; i++) {
+		const char *v;
+		if (skip_prefix(lines.items[i].string, "parent = \"", &v)) {
+			const char *q = strchr(v, '"');
+			if (q)
+				parent = xstrndup(v, q - v);
+			break;
+		}
+	}
+	string_list_clear(&lines, 0);
+	return parent;
+}
+
+int strand_branch_merged(struct repository *repo,
+			 const struct object_id *branch_tip,
+			 const struct object_id *target_tip)
+{
+	struct commit *branch = lookup_commit(repo, branch_tip);
+	struct commit *target = lookup_commit(repo, target_tip);
+
+	if (!branch || !target ||
+	    repo_parse_commit(repo, branch) || repo_parse_commit(repo, target))
+		return 0;
+	return repo_in_merge_bases(repo, branch, target);
 }

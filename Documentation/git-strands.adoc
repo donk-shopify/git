@@ -10,8 +10,11 @@ SYNOPSIS
 --------
 [verse]
 (EXPERIMENTAL!) 'git strands new' [--target <branch>] [--id <id>] [--name <name>]
-			[--branch <branch>] [--intent <path>]... [--message <md>]
-			[--remote <name>] [--dry-run]
+                [--branch <branch>] [--intent <path>]... [--message <md>]
+                [--remote <name>] [--dry-run]
+(EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
+(EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
+(EXPERIMENTAL!) 'git strands rm' [<id>] [--force] [--dry-run]
 (EXPERIMENTAL!) 'git strands show' [<id>] [--strand <id>]
 
 DESCRIPTION
@@ -44,6 +47,25 @@ COMMANDS
 new::
 	Allocate an id, set the merges-to target, mirror a root branch into the
 	forest, and write an empty `meta`. Prints the new id.
+
+branch add <branch> [--parent <parent>]::
+	Mirror `<branch>` into the forest and record a manifest fragment for it.
+
+branch rm <branch>::
+	Remove a branch's mirror ref and fragment, leaving the real branch.
+
+branch reparent <branch> --onto <parent>::
+	Repoint a forest branch's parent, refusing changes that form a cycle.
+
+branch list [--tree]::
+	List the forest branches, optionally as a parent/child tree.
+
+retarget --to <branch>::
+	Repoint the merges-to target, rewriting only the `for/` marker ref.
+
+rm [<id>]::
+	Delete every ref under a strand. Refuses unmerged branches without
+	`--force`.
 
 show::
 	Print a strand's id, target, and branch count.

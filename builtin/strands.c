@@ -15,6 +15,9 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands new [--target <branch>] [--id <id>] [--name <name>]\n"
 	   "                [--branch <branch>] [--intent <path>]... [--message <md>]\n"
 	   "                [--remote <name>] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
+	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands rm [<id>] [--force] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands show [<id>] [--strand <id>]"),
 	NULL
 };
@@ -218,6 +221,449 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	return 0;
 }
 
+/* Load a strand's ref forest or die. */
+static void load_strand_or_die(struct repository *repo, const char *id,
+			       struct strand *s)
+{
+	if (strand_load(repo, id, s))
+		die(_("unable to load strand '%s'"), id);
+}
+
+/* Load a strand's editable meta payload or die. */
+static void load_meta_or_die(struct repository *repo, const struct strand *s,
+			     struct strand_meta *meta)
+{
+	if (strand_meta_load(repo, s, meta))
+		die(_("strand '%s' has no meta commit"), s->id);
+}
+
+static int branch_add(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	const char *opt_parent = NULL, *opt_strand = NULL;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING('p', "parent", &opt_parent, N_("branch"),
+			   N_("parent branch within the strand")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf frag = STRBUF_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	struct object_id tip, new_meta;
+	const char *branch;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands branch add takes one branch"));
+	branch = argv[0];
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	if (strand_find_branch(&s, branch))
+		die(_("branch '%s' is already in the strand"), branch);
+	if (!branch_tip(repo, branch, &tip))
+		die(_("no branch named '%s'"), branch);
+	if (opt_parent && !strand_find_branch(&s, opt_parent))
+		die(_("parent '%s' is not in the strand"), opt_parent);
+
+	strand_branch_fragment_write(&frag, opt_parent,
+				     opt_parent ? "child" : "root");
+	strand_meta_set_fragment(&meta, branch, frag.buf);
+	strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
+
+	strand_ref_head(&ref, id, branch);
+	strand_plan_create(&plan, ref.buf, &tip);
+	strand_ref_meta(&ref, id);
+	strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
+
+	if (dry_run)
+		strand_plan_print(&plan);
+	else
+		strand_plan_commit(repo, &plan, "strands: branch add");
+
+	strand_plan_release(&plan);
+	strbuf_release(&frag);
+	strbuf_release(&ref);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int branch_rm(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	struct strand_branch *b;
+	struct object_id new_meta;
+	const char *branch;
+	char *id;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands branch rm takes one branch"));
+	branch = argv[0];
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	b = strand_find_branch(&s, branch);
+	if (!b)
+		die(_("branch '%s' is not in the strand"), branch);
+
+	for (i = 0; i < meta.fragments.nr; i++) {
+		char *parent = strand_fragment_parent(meta.fragments.items[i].util);
+		int is_child = parent && !strcmp(parent, branch);
+		free(parent);
+		if (is_child)
+			die(_("branch '%s' has children; reparent them first"),
+			    branch);
+	}
+
+	strand_meta_remove_fragment(&meta, branch);
+	strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
+
+	strand_ref_head(&ref, id, branch);
+	strand_plan_delete(&plan, ref.buf, &b->oid);
+	strand_ref_meta(&ref, id);
+	strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
+
+	if (dry_run)
+		strand_plan_print(&plan);
+	else
+		strand_plan_commit(repo, &plan, "strands: branch rm");
+
+	strand_plan_release(&plan);
+	strbuf_release(&ref);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int branch_reparent(int argc, const char **argv, const char *prefix,
+			   struct repository *repo)
+{
+	const char *opt_onto = NULL, *opt_strand = NULL;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "onto", &opt_onto, N_("branch"),
+			   N_("new parent branch")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf frag = STRBUF_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	struct object_id new_meta;
+	const char *branch;
+	char *walk, *id;
+	size_t guard;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands branch reparent takes one branch"));
+	if (!opt_onto)
+		die(_("reparent requires --onto <branch>"));
+	branch = argv[0];
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	if (!strand_find_branch(&s, branch))
+		die(_("branch '%s' is not in the strand"), branch);
+	if (!strand_find_branch(&s, opt_onto))
+		die(_("parent '%s' is not in the strand"), opt_onto);
+	if (!strcmp(branch, opt_onto))
+		die(_("a branch cannot be its own parent (cycle)"));
+
+	/* Walking up from the new parent must not reach the branch. */
+	walk = xstrdup(opt_onto);
+	for (guard = 0; guard <= meta.fragments.nr; guard++) {
+		struct string_list_item *it =
+			string_list_lookup(&meta.fragments, walk);
+		char *parent = it ? strand_fragment_parent(it->util) : NULL;
+		if (!parent)
+			break;
+		if (!strcmp(parent, branch)) {
+			free(parent);
+			free(walk);
+			die(_("reparenting '%s' onto '%s' would create a cycle"),
+			    branch, opt_onto);
+		}
+		free(walk);
+		walk = parent;
+	}
+	free(walk);
+
+	strand_branch_fragment_write(&frag, opt_onto, "child");
+	strand_meta_set_fragment(&meta, branch, frag.buf);
+	strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
+
+	strand_ref_meta(&ref, id);
+	strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
+
+	if (dry_run)
+		strand_plan_print(&plan);
+	else
+		strand_plan_commit(repo, &plan, "strands: branch reparent");
+
+	strand_plan_release(&plan);
+	strbuf_release(&frag);
+	strbuf_release(&ref);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static void print_tree(struct strand_meta *meta, struct string_list *all,
+		       const char *branch, int depth)
+{
+	size_t i;
+	int d;
+
+	for (d = 0; d < depth; d++)
+		fputs("  ", stdout);
+	printf("%s\n", branch);
+
+	for (i = 0; i < all->nr; i++) {
+		const char *cand = all->items[i].string;
+		struct string_list_item *it =
+			string_list_lookup(&meta->fragments, cand);
+		char *parent = it ? strand_fragment_parent(it->util) : NULL;
+		if (parent && !strcmp(parent, branch))
+			print_tree(meta, all, cand, depth + 1);
+		free(parent);
+	}
+}
+
+static int branch_list(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	int tree = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "tree", &tree, N_("show parent/child topology")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct string_list all = STRING_LIST_INIT_DUP;
+	char *id;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands branch list takes no arguments"));
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	for (i = 0; i < s.branches_nr; i++)
+		string_list_insert(&all, s.branches[i].name);
+
+	if (!tree) {
+		for (i = 0; i < all.nr; i++)
+			printf("%s\n", all.items[i].string);
+	} else {
+		for (i = 0; i < all.nr; i++) {
+			const char *cand = all.items[i].string;
+			struct string_list_item *it =
+				string_list_lookup(&meta.fragments, cand);
+			char *parent = it ? strand_fragment_parent(it->util) : NULL;
+			int is_root = !parent ||
+				      !string_list_lookup(&meta.fragments, parent);
+			free(parent);
+			if (is_root)
+				print_tree(&meta, &all, cand, 0);
+		}
+	}
+
+	string_list_clear(&all, 0);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int subcmd_branch(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	parse_opt_subcommand_fn *fn = NULL;
+	struct option options[] = {
+		OPT_SUBCOMMAND("add", &fn, branch_add),
+		OPT_SUBCOMMAND("rm", &fn, branch_rm),
+		OPT_SUBCOMMAND("reparent", &fn, branch_reparent),
+		OPT_SUBCOMMAND("list", &fn, branch_list),
+		OPT_END()
+	};
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	return fn(argc, argv, prefix, repo);
+}
+
+static int subcmd_retarget(int argc, const char **argv, const char *prefix,
+			   struct repository *repo)
+{
+	const char *opt_to = NULL, *opt_strand = NULL;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "to", &opt_to, N_("branch"),
+			   N_("new merges-to target")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	struct object_id new_tip, old_for;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands retarget takes no positional arguments"));
+	if (!opt_to)
+		die(_("retarget requires --to <branch>"));
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	if (!s.target)
+		die(_("strand '%s' has no target"), id);
+	if (!branch_tip(repo, opt_to, &new_tip))
+		die(_("target '%s' is not a branch"), opt_to);
+
+	if (strcmp(s.target, opt_to)) {
+		strand_ref_for(&ref, id, s.target);
+		if (refs_resolve_ref_unsafe(get_main_ref_store(repo), ref.buf,
+					    RESOLVE_REF_READING, &old_for, NULL))
+			strand_plan_delete(&plan, ref.buf, &old_for);
+		strand_ref_for(&ref, id, opt_to);
+		strand_plan_create(&plan, ref.buf, &new_tip);
+
+		if (dry_run)
+			strand_plan_print(&plan);
+		else
+			strand_plan_commit(repo, &plan, "strands: retarget");
+	}
+
+	strand_plan_release(&plan);
+	strbuf_release(&ref);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+struct collect_delete {
+	struct strand_ref_plan *plan;
+};
+
+static int collect_delete_cb(const struct reference *ref, void *cb_data)
+{
+	struct collect_delete *c = cb_data;
+	strand_plan_delete(c->plan, ref->name, ref->oid);
+	return 0;
+}
+
+static int subcmd_rm(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	int force = 0, dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL('f', "force", &force,
+			 N_("delete even if branches are unmerged")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct collect_delete cd = { .plan = &plan };
+	struct refs_for_each_ref_options iter = { 0 };
+	struct strbuf prefix_buf = STRBUF_INIT;
+	const char *positional;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	positional = argc ? argv[0] : NULL;
+
+	id = resolve_strand(repo, positional, opt_strand);
+	load_strand_or_die(repo, id, &s);
+
+	if (!force && s.target) {
+		struct object_id target_tip;
+		if (branch_tip(repo, s.target, &target_tip)) {
+			struct strbuf unmerged = STRBUF_INIT;
+			size_t i;
+			for (i = 0; i < s.branches_nr; i++)
+				if (!strand_branch_merged(repo, &s.branches[i].oid,
+							  &target_tip))
+					strbuf_addf(&unmerged, "%s%s",
+						    unmerged.len ? ", " : "",
+						    s.branches[i].name);
+			if (unmerged.len)
+				die(_("strand '%s' has unmerged branches (%s); "
+				      "use --force"), id, unmerged.buf);
+			strbuf_release(&unmerged);
+		}
+	}
+
+	strbuf_addf(&prefix_buf, "%s%s/", STRAND_REF_PREFIX, id);
+	iter.prefix = prefix_buf.buf;
+	refs_for_each_ref_ext(get_main_ref_store(repo), collect_delete_cb, &cd,
+			      &iter);
+
+	if (dry_run)
+		strand_plan_print(&plan);
+	else
+		strand_plan_commit(repo, &plan, "strands: rm");
+
+	strand_plan_release(&plan);
+	strbuf_release(&prefix_buf);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
@@ -254,6 +700,9 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 	parse_opt_subcommand_fn *fn = NULL;
 	struct option options[] = {
 		OPT_SUBCOMMAND("new", &fn, subcmd_new),
+		OPT_SUBCOMMAND("branch", &fn, subcmd_branch),
+		OPT_SUBCOMMAND("retarget", &fn, subcmd_retarget),
+		OPT_SUBCOMMAND("rm", &fn, subcmd_rm),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_END()
 	};

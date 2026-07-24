@@ -158,4 +158,55 @@ void strand_write_meta(struct repository *repo,
 		       const struct object_id *parent_meta,
 		       struct object_id *out_meta);
 
+/*
+ * The editable payload of a strand's meta commit: the manifest fields plus one
+ * fragment per forest branch.  This is the read side of the read-modify-write
+ * cycle the shaping commands use; a rewrite preserves untouched fragments
+ * byte-for-byte so concurrent writers union cleanly.
+ */
+struct strand_meta {
+	char *id;
+	char *name;
+	struct string_list intents;	/* DUP */
+	struct string_list fragments;	/* DUP; item->util = char* content (owned) */
+};
+
+#define STRAND_META_INIT { \
+	.intents = STRING_LIST_INIT_DUP, \
+	.fragments = STRING_LIST_INIT_DUP, \
+}
+
+void strand_meta_init(struct strand_meta *m);
+void strand_meta_release(struct strand_meta *m);
+
+/*
+ * Load the editable meta payload for a loaded strand.  Reads the manifest and
+ * one fragment per branch mirror.  Returns 0 on success, -1 if the strand has
+ * no meta commit.
+ */
+int strand_meta_load(struct repository *repo, const struct strand *s,
+		     struct strand_meta *out);
+
+/* Insert or replace the fragment for `branch`. */
+void strand_meta_set_fragment(struct strand_meta *m, const char *branch,
+			      const char *content);
+
+/* Remove the fragment for `branch`; returns 1 if one was removed. */
+int strand_meta_remove_fragment(struct strand_meta *m, const char *branch);
+
+/* Rewrite the meta commit from the payload, chaining onto `parent_meta`. */
+void strand_meta_write(struct repository *repo, const struct strand_meta *m,
+		       const struct object_id *parent_meta,
+		       struct object_id *out_meta);
+
+/* Extract the parent branch recorded in a fragment, or NULL. */
+char *strand_fragment_parent(const char *content);
+
+/*
+ * Return 1 if `branch_tip` is contained in (merged into) `target_tip`.
+ */
+int strand_branch_merged(struct repository *repo,
+			 const struct object_id *branch_tip,
+			 const struct object_id *target_tip);
+
 #endif /* STRAND_H */
