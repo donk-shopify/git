@@ -3,15 +3,20 @@
  */
 
 #include "builtin.h"
+#include "config.h"
 #include "date.h"
 #include "gettext.h"
 #include "ident.h"
 #include "parse-options.h"
 #include "refs.h"
+#include "refspec.h"
+#include "remote.h"
 #include "repository.h"
+#include "reset.h"
 #include "strand.h"
 #include "strbuf.h"
 #include "string-list.h"
+#include "transport.h"
 
 static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands new [--target <branch>] [--id <id>] [--name <name>]\n"
@@ -20,6 +25,8 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands rm [<id>] [--force] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands show [<id>] [--strand <id>]"),
 	NULL
@@ -77,6 +84,45 @@ static void first_body_line(const char *body, struct strbuf *out)
 	strbuf_trim(out);
 	if (!out->len)
 		strbuf_addstr(out, "(no subject)");
+}
+
+/* Resolve a remote by name (default origin), dying if it is unusable. */
+static struct remote *strand_remote(const char *remote_name)
+{
+	struct remote *remote = remote_get(remote_name ? remote_name : "origin");
+
+	if (!remote || !remote->url.nr)
+		die(_("no configured remote '%s'"),
+		    remote_name ? remote_name : "origin");
+	return remote;
+}
+
+/* Push `rs` to `remote_name`, dying on transport failure. */
+static void transport_push_namespace(struct repository *repo,
+				     const char *remote_name, struct refspec *rs)
+{
+	struct remote *remote = strand_remote(remote_name);
+	struct transport *transport = transport_get(remote, remote->url.v[0]);
+	unsigned int reject = 0;
+	int err;
+
+	err = transport_push(repo, transport, rs, 0, &reject);
+	err |= transport_disconnect(transport);
+	if (err)
+		die(_("failed to push to '%s'"), remote->name);
+}
+
+/* Extract the strand id from a refs/strands/<id>/... ref name, or NULL. */
+static char *id_from_strand_ref(const char *refname)
+{
+	const char *rest, *slash;
+
+	if (!skip_prefix(refname, STRAND_REF_PREFIX, &rest))
+		return NULL;
+	slash = strchr(rest, '/');
+	if (!slash)
+		return NULL;
+	return xstrndup(rest, slash - rest);
 }
 
 /*
@@ -256,10 +302,18 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	strand_ref_meta(&ref, id);
 	strand_plan_create(&plan, ref.buf, &meta_oid);
 
-	if (dry_run)
+	if (dry_run) {
 		strand_plan_print(&plan);
-	else
+	} else {
 		strand_plan_commit(repo, &plan, "strands: new");
+		if (opt_remote) {
+			struct refspec rs = REFSPEC_INIT_PUSH;
+			refspec_appendf(&rs, "refs/strands/%s/*:refs/strands/%s/*",
+					id, id);
+			transport_push_namespace(repo, opt_remote, &rs);
+			refspec_clear(&rs);
+		}
+	}
 
 	printf("%s\n", id);
 
@@ -982,6 +1036,299 @@ static int subcmd_talk(int argc, const char **argv, const char *prefix,
 	return fn(argc, argv, prefix, repo);
 }
 
+static int subcmd_push(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL, *opt_remote = NULL;
+	int all = 0, set_upstream = 0, dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("remote to publish to")),
+		OPT_BOOL(0, "all", &all, N_("push every branch in the strand")),
+		OPT_BOOL('u', "set-upstream", &set_upstream,
+			 N_("record tracking for later plain git push")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refspecs; publish nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct string_list branches = STRING_LIST_INIT_DUP;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct refspec rs = REFSPEC_INIT_PUSH;
+	struct transport_ls_refs_options ls = TRANSPORT_LS_REFS_OPTIONS_INIT;
+	struct remote *remote;
+	struct transport *transport;
+	const struct ref *remote_refs;
+	struct strbuf mirror = STRBUF_INIT;
+	char *id;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+
+	if (argc) {
+		int j;
+		for (j = 0; j < argc; j++)
+			string_list_append(&branches, argv[j]);
+	} else if (all) {
+		for (i = 0; i < s.branches_nr; i++)
+			string_list_append(&branches, s.branches[i].name);
+	} else {
+		char *head = head_branch(repo);
+		if (!head)
+			die(_("detached HEAD; name a branch or use --all"));
+		string_list_append_nodup(&branches, head);
+	}
+
+	remote = strand_remote(opt_remote);
+	transport = transport_get(remote, remote->url.v[0]);
+	remote_refs = transport_get_remote_refs(transport, &ls);
+
+	for (i = 0; i < branches.nr; i++) {
+		const char *branch = branches.items[i].string;
+		struct strand_branch *b = strand_find_branch(&s, branch);
+		const struct ref *rref;
+		struct object_id tip;
+
+		if (!b)
+			die(_("branch '%s' is not in the strand"), branch);
+		if (!branch_tip(repo, branch, &tip))
+			die(_("no branch named '%s'"), branch);
+
+		strand_ref_head(&mirror, id, branch);
+		rref = get_remote_ref(remote_refs, mirror.buf);
+		if (rref && !oideq(&rref->old_oid, &b->oid))
+			die(_("stale lease: the remote mirror of '%s' moved; "
+			      "fetch first"), branch);
+
+		refspec_appendf(&rs, "+refs/heads/%s:refs/strands/%s/heads/%s",
+				branch, id, branch);
+		strand_plan_update(&plan, mirror.buf, &tip, &b->oid);
+	}
+
+	/* Done reading the advertisement; a push needs a fresh connection. */
+	transport_disconnect(transport);
+
+	if (dry_run) {
+		for (i = 0; i < (size_t)rs.nr; i++)
+			printf("push %s\n", rs.items[i].raw);
+	} else {
+		struct transport *pusht = transport_get(remote, remote->url.v[0]);
+		unsigned int reject = 0;
+		int err = transport_push(repo, pusht, &rs,
+					 TRANSPORT_PUSH_FORCE, &reject);
+		err |= transport_disconnect(pusht);
+		if (err)
+			die(_("failed to push to '%s'"), remote->name);
+		strand_plan_commit(repo, &plan, "strands: push");
+		if (set_upstream) {
+			for (i = 0; i < branches.nr; i++) {
+				const char *branch = branches.items[i].string;
+				struct strbuf key = STRBUF_INIT, val = STRBUF_INIT;
+				strbuf_addf(&key, "branch.%s.remote", branch);
+				repo_config_set_gently(repo, key.buf, remote->name);
+				strbuf_reset(&key);
+				strbuf_addf(&key, "branch.%s.merge", branch);
+				strbuf_addf(&val, "refs/strands/%s/heads/%s", id, branch);
+				repo_config_set_gently(repo, key.buf, val.buf);
+				strbuf_release(&key);
+				strbuf_release(&val);
+			}
+		}
+	}
+
+	refspec_clear(&rs);
+	strand_plan_release(&plan);
+	transport_ls_refs_options_release(&ls);
+	string_list_clear(&branches, 0);
+	strbuf_release(&mirror);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+/* Collect the strand ids advertised by a remote, optionally by --target. */
+static void ids_on_remote(const struct ref *remote_refs, const char *target,
+			  struct string_list *ids)
+{
+	const struct ref *r;
+	size_t i;
+
+	for (r = remote_refs; r; r = r->next) {
+		char *rid = id_from_strand_ref(r->name);
+		if (rid)
+			string_list_insert(ids, rid);
+		free(rid);
+	}
+	if (!target)
+		return;
+	for (i = ids->nr; i-- > 0;) {
+		struct strbuf want = STRBUF_INIT;
+		const struct ref *rr;
+		int found = 0;
+		strbuf_addf(&want, "refs/strands/%s/for/%s",
+			    ids->items[i].string, target);
+		for (rr = remote_refs; rr; rr = rr->next)
+			if (!strcmp(rr->name, want.buf)) {
+				found = 1;
+				break;
+			}
+		strbuf_release(&want);
+		if (!found)
+			string_list_remove(ids, ids->items[i].string, 0);
+	}
+}
+
+struct prune_cb {
+	struct strand_ref_plan *plan;
+	struct string_list *fetched;
+};
+
+static int prune_cb(const struct reference *ref, void *cb_data)
+{
+	struct prune_cb *p = cb_data;
+	if (!string_list_has_string(p->fetched, ref->name))
+		strand_plan_delete(p->plan, ref->name, ref->oid);
+	return 0;
+}
+
+static int subcmd_fetch(int argc, const char **argv, const char *prefix,
+			struct repository *repo)
+{
+	const char *opt_remote = NULL, *opt_target = NULL, *opt_checkout = NULL;
+	int all = 0, prune = 0, materialize = 0, dry_run = 0;
+	struct option options[] = {
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("remote to fetch from")),
+		OPT_STRING(0, "target", &opt_target, N_("branch"),
+			   N_("fetch every strand that merges to this target")),
+		OPT_STRING(0, "checkout", &opt_checkout, N_("branch"),
+			   N_("check out a strand branch after fetching")),
+		OPT_BOOL(0, "all", &all, N_("fetch every strand on the remote")),
+		OPT_BOOL(0, "prune", &prune,
+			 N_("delete local strand refs absent upstream")),
+		OPT_BOOL(0, "materialize", &materialize,
+			 N_("recompute the local handle after fetching")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refspecs; fetch nothing")),
+		OPT_END()
+	};
+	struct string_list ids = STRING_LIST_INIT_DUP;
+	struct string_list fetched = STRING_LIST_INIT_DUP;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct transport_ls_refs_options ls = TRANSPORT_LS_REFS_OPTIONS_INIT;
+	struct remote *remote;
+	struct transport *transport;
+	const struct ref *remote_refs;
+	struct ref *ref_map = NULL, **tail = &ref_map, *rm;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	if (materialize)
+		die(_("--materialize is not yet available"));
+
+	remote = strand_remote(opt_remote);
+	transport = transport_get(remote, remote->url.v[0]);
+	remote_refs = transport_get_remote_refs(transport, &ls);
+
+	if (argc) {
+		int j;
+		for (j = 0; j < argc; j++)
+			string_list_insert(&ids, argv[j]);
+	} else if (all || opt_target) {
+		ids_on_remote(remote_refs, opt_target, &ids);
+	} else {
+		die(_("specify a strand id, --all, or --target"));
+	}
+	if (!ids.nr)
+		die(_("no matching strand on '%s'"), remote->name);
+
+	for (i = 0; i < ids.nr; i++) {
+		struct refspec_item spec = { 0 };
+		struct strbuf raw = STRBUF_INIT;
+		strbuf_addf(&raw, "+refs/strands/%s/*:refs/strands/%s/*",
+			    ids.items[i].string, ids.items[i].string);
+		if (refspec_item_init_fetch(&spec, raw.buf))
+			get_fetch_map(remote_refs, &spec, &tail, 0);
+		refspec_item_clear(&spec);
+		strbuf_release(&raw);
+	}
+
+	if (dry_run) {
+		for (i = 0; i < ids.nr; i++)
+			printf("fetch +refs/strands/%s/*:refs/strands/%s/*\n",
+			       ids.items[i].string, ids.items[i].string);
+		transport_disconnect(transport);
+		goto done;
+	}
+
+	if (transport_fetch_refs(transport, ref_map))
+		die(_("failed to fetch from '%s'"), remote->name);
+
+	for (rm = ref_map; rm; rm = rm->next) {
+		if (!rm->peer_ref)
+			continue;
+		strand_plan_update(&plan, rm->peer_ref->name, &rm->old_oid,
+				   NULL);
+		string_list_insert(&fetched, rm->peer_ref->name);
+	}
+
+	if (prune) {
+		struct prune_cb pc = { .plan = &plan, .fetched = &fetched };
+		for (i = 0; i < ids.nr; i++) {
+			struct refs_for_each_ref_options iter = { 0 };
+			struct strbuf pfx = STRBUF_INIT;
+			strbuf_addf(&pfx, "refs/strands/%s/",
+				    ids.items[i].string);
+			iter.prefix = pfx.buf;
+			refs_for_each_ref_ext(get_main_ref_store(repo), prune_cb,
+					      &pc, &iter);
+			strbuf_release(&pfx);
+		}
+	}
+
+	strand_plan_commit(repo, &plan, "strands: fetch");
+	transport_disconnect(transport);
+
+	if (opt_checkout) {
+		const char *fid = ids.items[0].string;
+		struct strbuf mref = STRBUF_INIT, bref = STRBUF_INIT;
+		struct object_id tip;
+		struct reset_working_tree_options ropts = { 0 };
+
+		strand_ref_head(&mref, fid, opt_checkout);
+		if (!refs_resolve_ref_unsafe(get_main_ref_store(repo), mref.buf,
+					     RESOLVE_REF_READING, &tip, NULL))
+			die(_("branch '%s' is not in the strand"), opt_checkout);
+		strbuf_addf(&bref, "refs/heads/%s", opt_checkout);
+		refs_update_ref(get_main_ref_store(repo),
+				"strands: fetch --checkout", bref.buf, &tip,
+				NULL, 0, UPDATE_REFS_DIE_ON_ERR);
+		ropts.oid = &tip;
+		ropts.branch = bref.buf;
+		ropts.flags = RESET_WORKING_TREE_UPDATE_HEAD |
+			      RESET_WORKING_TREE_HARD;
+		ropts.default_reflog_action = "strands fetch";
+		if (reset_working_tree(repo, &ropts))
+			die(_("could not check out '%s'"), opt_checkout);
+		strbuf_release(&mref);
+		strbuf_release(&bref);
+	}
+
+done:
+	free_refs(ref_map);
+	strand_plan_release(&plan);
+	transport_ls_refs_options_release(&ls);
+	string_list_clear(&ids, 0);
+	string_list_clear(&fetched, 0);
+	return 0;
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
@@ -1021,6 +1368,8 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("branch", &fn, subcmd_branch),
 		OPT_SUBCOMMAND("retarget", &fn, subcmd_retarget),
 		OPT_SUBCOMMAND("rm", &fn, subcmd_rm),
+		OPT_SUBCOMMAND("push", &fn, subcmd_push),
+		OPT_SUBCOMMAND("fetch", &fn, subcmd_fetch),
 		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_END()

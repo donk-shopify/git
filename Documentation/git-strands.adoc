@@ -15,6 +15,8 @@ SYNOPSIS
 (EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
 (EXPERIMENTAL!) 'git strands rm' [<id>] [--force] [--dry-run]
+(EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
+(EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
 (EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands show' [<id>] [--strand <id>]
 
@@ -67,6 +69,18 @@ retarget --to <branch>::
 rm [<id>]::
 	Delete every ref under a strand. Refuses unmerged branches without
 	`--force`.
+
+push [<branch>...]::
+	Publish the caller's `heads/<branch>` mirror(s) to the remote (default
+	`HEAD`; `--all` for every branch in the strand). A non-fast-forward
+	mirror uses `--force-with-lease` semantics and a stale lease fails.
+	`--set-upstream` records tracking; `--dry-run` prints the refspecs.
+
+fetch [<id>]::
+	Reconstruct a strand's refs in one refspec. `--all` fetches every
+	strand; `--target` selects by merges-to target; `--prune` drops refs
+	that vanished upstream; `--checkout` checks a branch out; `--dry-run`
+	prints the refspecs.
 
 talk say [--message <md> | --file <path>]::
 	Append one immutable message to the conversation. `--in-reply-to`
