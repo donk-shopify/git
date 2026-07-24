@@ -36,8 +36,8 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands rm [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands materialize [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]"),
-	N_("(EXPERIMENTAL!) git strands archive [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]"),
+	N_("(EXPERIMENTAL!) git strands materialize [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands archive [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands intent (synthesize|show|list|check) [<args>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
@@ -1405,12 +1405,14 @@ static int subcmd_materialize(int argc, const char **argv, const char *prefix,
 {
 	const char *opt_strand = NULL, *opt_ref = NULL, *opt_tag = NULL;
 	const char *opt_sign = NULL, *opt_remote = NULL;
-	int check = 0, do_push = 0;
+	int check = 0, do_push = 0, dry_run = 0;
 	struct option options[] = {
 		OPT_STRING(0, "strand", &opt_strand, N_("id"),
 			   N_("strand to act on")),
 		OPT_STRING(0, "ref", &opt_ref, N_("refname"),
 			   N_("write the handle to this ref")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the ref updates without making them")),
 		{ .type = OPTION_STRING, .long_name = "sign",
 		  .value = &opt_sign, .argh = N_("keyid"),
 		  .help = N_("GPG-sign the strand-commit"),
@@ -1484,6 +1486,15 @@ static int subcmd_materialize(int argc, const char **argv, const char *prefix,
 		}
 		strbuf_release(&tag);
 	}
+	if (dry_run) {
+		strand_plan_print(&plan);
+		strand_plan_release(&plan);
+		strbuf_release(&ref);
+		strand_meta_release(&meta);
+		strand_release(&s);
+		free(id);
+		return 0;
+	}
 	if (plan.nr)
 		strand_plan_commit(repo, &plan, "strands: materialize");
 
@@ -1512,10 +1523,12 @@ static int subcmd_archive(int argc, const char **argv, const char *prefix,
 {
 	const char *opt_strand = NULL, *opt_branch = NULL, *opt_status = NULL;
 	const char *opt_remote = NULL;
-	int no_bundle = 0, delete_forest = 0, do_push = 0;
+	int no_bundle = 0, delete_forest = 0, do_push = 0, dry_run = 0;
 	struct option options[] = {
 		OPT_STRING(0, "strand", &opt_strand, N_("id"),
 			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the ref updates without making them")),
 		OPT_STRING(0, "branch", &opt_branch, N_("branch"),
 			   N_("meta-branch to write to (default refs/meta/strands)")),
 		OPT_STRING(0, "status", &opt_status, N_("state"),
@@ -1576,7 +1589,6 @@ static int subcmd_archive(int argc, const char **argv, const char *prefix,
 		strand_plan_update(&plan, meta_branch, &commit, &parent);
 	else
 		strand_plan_create(&plan, meta_branch, &commit);
-	strand_plan_commit(repo, &plan, "strands: archive");
 
 	if (delete_forest) {
 		struct strand_ref_plan dp = STRAND_REF_PLAN_INIT;
@@ -1587,9 +1599,28 @@ static int subcmd_archive(int argc, const char **argv, const char *prefix,
 		iter.prefix = pfx.buf;
 		refs_for_each_ref_ext(get_main_ref_store(repo), collect_delete_cb,
 				      &cd, &iter);
-		strand_plan_commit(repo, &dp, "strands: archive --delete-forest");
+		if (dry_run) {
+			strand_plan_print(&plan);
+			strand_plan_print(&dp);
+		} else {
+			strand_plan_commit(repo, &plan, "strands: archive");
+			strand_plan_commit(repo, &dp,
+					   "strands: archive --delete-forest");
+		}
 		strand_plan_release(&dp);
 		strbuf_release(&pfx);
+	} else if (dry_run) {
+		strand_plan_print(&plan);
+	} else {
+		strand_plan_commit(repo, &plan, "strands: archive");
+	}
+
+	if (dry_run) {
+		strand_plan_release(&plan);
+		strand_meta_release(&meta);
+		strand_release(&s);
+		free(id);
+		return 0;
 	}
 
 	if (do_push) {
@@ -1907,7 +1938,7 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 {
 	const char *opt_strand = NULL, *opt_method = NULL, *opt_path = NULL;
 	const char *opt_onto = NULL;
-	int all = 0, write = 0;
+	int all = 0, write = 0, dry_run = 0;
 	struct option options[] = {
 		OPT_STRING(0, "method", &opt_method, N_("m"),
 			   N_("snapshot, replay, or regenerate")),
@@ -1917,6 +1948,8 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 			   N_("base synthesis on this branch (default the target)")),
 		OPT_BOOL(0, "all", &all, N_("cover every referenced intent")),
 		OPT_BOOL(0, "write", &write, N_("store into the meta intents/")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("with --write, print the ref update only")),
 		OPT_STRING(0, "strand", &opt_strand, N_("id"),
 			   N_("strand to act on")),
 		OPT_END()
@@ -1974,7 +2007,11 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 		strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
 		strand_ref_meta(&ref, id);
 		strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
-		strand_plan_commit(repo, &plan, "strands: intent synthesize");
+		if (dry_run)
+			strand_plan_print(&plan);
+		else
+			strand_plan_commit(repo, &plan,
+					   "strands: intent synthesize");
 		strand_plan_release(&plan);
 		strbuf_release(&ref);
 	}
@@ -2578,7 +2615,7 @@ static int subcmd_status(int argc, const char **argv, const char *prefix,
 		size_t n = 0;
 		struct object_id onto;
 		topo_order(&s, order, &n);
-		select_intent_paths(&meta, NULL, 0, &paths);
+		select_intent_paths(&meta, NULL, 1, &paths);
 		if (have_target)
 			oidcpy(&onto, &target_tip);
 		for (i = 0; i < paths.nr; i++) {

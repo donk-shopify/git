@@ -15,8 +15,8 @@ SYNOPSIS
 (EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
 (EXPERIMENTAL!) 'git strands rm' [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]
-(EXPERIMENTAL!) 'git strands materialize' [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check]
-(EXPERIMENTAL!) 'git strands archive' [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push]
+(EXPERIMENTAL!) 'git strands materialize' [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]
+(EXPERIMENTAL!) 'git strands archive' [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]
 (EXPERIMENTAL!) 'git strands intent' (synthesize|show|list|check) [<args>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
 (EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
@@ -46,6 +46,19 @@ A strand's live, hand-edited store is its *active-mode ref forest* under
 
 The strand `<id>` is a single ref segment obeying the same character rules git
 applies to a branch name.
+
+A strand has two further, purely derived storage forms. The *tool-mode* handle
+is a single strand-commit at `refs/strands/for/<target>/<id>`, produced only by
+`materialize`: its parents are the forest branch tips in sorted, deduplicated
+order and its tree is the `meta` tree with the conversation additionally
+projected to `conversation.mbox`. It is computed with a fixed committer identity
+and a committer date taken from the newest branch tip, so identical forests
+yield byte-identical commits. The *archive-mode* record is a per-strand
+directory on an orphan meta-branch (default `refs/meta/strands`), produced only
+by `archive`, carrying `strand.toml`, `conversation.mbox`, `intents/`, a
+`STATUS`, and a `branches.bundle` from which the deleted forest can be
+reconstructed. `git strands` never writes either form except through those two
+commands, and either can be recomputed from the forest at any time.
 
 THIS COMMAND IS EXPERIMENTAL. THE BEHAVIOR MAY CHANGE.
 
@@ -147,14 +160,80 @@ talk mbox [--output <path>]::
 talk thread <msg-id>::
 	Render one message and its replies.
 
-show::
-	Print a strand's id, target, and branch count.
+DRY RUN
+-------
+
+Every mutating subcommand accepts `--dry-run`, which performs no ref update and
+prints exactly the ref updates it would make, one per line, in the form:
+
+	create|update|delete <refname> [<new-oid> [<old-oid>]]
+
+Re-running a command whose effect is already satisfied changes nothing and
+exits 0.
+
+CONFIGURATION
+-------------
+
+strands.regenerateCommand::
+	The shell command `intent synthesize --method regenerate` runs to
+	regenerate an intent. It is invoked with `GIT_STRAND_ID` and
+	`GIT_STRAND_INTENT_PATH` in the environment and its standard output
+	becomes the intent. `regenerate` fails when this is unset rather than
+	guessing.
+
+JSON SCHEMA
+-----------
+
+`git strands list --format json` prints an array of objects. Each active-mode
+strand is:
+
+	{ "id": <string>, "target": <string>, "branches": <number>,
+	  "status": "active" }
+
+Each archived-mode strand (with `--archived`) additionally carries
+`"archived": true` and a `"status"` of `merged` or `abandoned`.
 
 EXIT STATUS
 -----------
 
-`git strands` returns 0 on success. Errors are reported with a diagnostic
-message and a non-zero status.
+`git strands` follows git's usual conventions:
+
+0::
+	Success.
+1::
+	Reserved for the `--check` and `--drift` modes of `materialize`,
+	`status`, and `intent check`: the command completed but the derived
+	artifact is stale or the strand is unhealthy. Nothing is written.
+128::
+	A fatal error (a missing or ambiguous strand, an unmerged branch
+	without `--force`, an unresolved `replay` conflict, a stale push lease,
+	an unset `strands.regenerateCommand`, and the like).
+129::
+	Usage error (an unknown option or a malformed invocation).
+
+EXAMPLES
+--------
+
+Create a strand for a feature that merges to `main`, seeded with a message::
++
+----
+$ git strands new --id widget --target main --branch feature \
+	--intent docs/widget.md --message "kick off the widget"
+----
+
+Add a child branch and reconcile the shared intent::
++
+----
+$ git strands branch add feature-tests --parent feature --strand widget
+$ git strands intent synthesize widget --method replay --write
+----
+
+Gate CI on a materialised, drift-free strand::
++
+----
+$ git strands materialize widget --check
+$ git strands status widget --drift --check
+----
 
 GIT
 ---
