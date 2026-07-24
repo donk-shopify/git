@@ -1,0 +1,59 @@
+git-strands(1)
+==============
+
+NAME
+----
+git-strands - EXPERIMENTAL: create, use, and collaborate on strands
+
+
+SYNOPSIS
+--------
+[verse]
+(EXPERIMENTAL!) 'git strands new' [--target <branch>] [--id <id>] [--name <name>]
+			[--branch <branch>] [--intent <path>]... [--message <md>]
+			[--remote <name>] [--dry-run]
+(EXPERIMENTAL!) 'git strands show' [<id>] [--strand <id>]
+
+DESCRIPTION
+-----------
+
+A *strand* is a federated forest of related branches bound by one mboxrd
+conversation, a merges-to target, and optionally one or more synthesised
+triple-helix intents. `git strands` is the porcelain that creates, uses, and
+collaborates on strands.
+
+A strand's live, hand-edited store is its *active-mode ref forest* under
+`refs/strands/<id>/*`:
+
+`refs/strands/<id>/heads/<branch>`::
+	one mirror ref per forest branch.
+`refs/strands/<id>/for/<target>`::
+	the sole marker ref whose name carries the merges-to target.
+`refs/strands/<id>/meta`::
+	a commit whose tree carries the manifest, the conversation, and the
+	synthesised intents.
+
+The strand `<id>` is a single ref segment obeying the same character rules git
+applies to a branch name.
+
+THIS COMMAND IS EXPERIMENTAL. THE BEHAVIOR MAY CHANGE.
+
+COMMANDS
+--------
+
+new::
+	Allocate an id, set the merges-to target, mirror a root branch into the
+	forest, and write an empty `meta`. Prints the new id.
+
+show::
+	Print a strand's id, target, and branch count.
+
+EXIT STATUS
+-----------
+
+`git strands` returns 0 on success. Errors are reported with a diagnostic
+message and a non-zero status.
+
+GIT
+---
+Part of the linkgit:git[1] suite

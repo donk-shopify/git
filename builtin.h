@@ -259,6 +259,7 @@ int cmd_show_index(int argc, const char **argv, const char *prefix, struct repos
 int cmd_sparse_checkout(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_status(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_stash(int argc, const char **argv, const char *prefix, struct repository *repo);
+int cmd_strands(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_stripspace(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_submodule__helper(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_switch(int argc, const char **argv, const char *prefix, struct repository *repo);

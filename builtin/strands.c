@@ -1,0 +1,264 @@
+/*
+ * "git strands" builtin: create, use, and collaborate on strands.
+ */
+
+#include "builtin.h"
+#include "gettext.h"
+#include "parse-options.h"
+#include "refs.h"
+#include "repository.h"
+#include "strand.h"
+#include "strbuf.h"
+#include "string-list.h"
+
+static const char * const strands_usage[] = {
+	N_("(EXPERIMENTAL!) git strands new [--target <branch>] [--id <id>] [--name <name>]\n"
+	   "                [--branch <branch>] [--intent <path>]... [--message <md>]\n"
+	   "                [--remote <name>] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands show [<id>] [--strand <id>]"),
+	NULL
+};
+
+static char *head_branch(struct repository *repo)
+{
+	struct object_id oid;
+	int flags = 0;
+	const char *head;
+
+	head = refs_resolve_ref_unsafe(get_main_ref_store(repo), "HEAD",
+				       RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE,
+				       &oid, &flags);
+	if (!head || !skip_prefix(head, "refs/heads/", &head))
+		return NULL;
+	return xstrdup(head);
+}
+
+static int branch_tip(struct repository *repo, const char *branch,
+		      struct object_id *oid)
+{
+	struct strbuf ref = STRBUF_INIT;
+	int found;
+
+	strbuf_addf(&ref, "refs/heads/%s", branch);
+	found = !!refs_resolve_ref_unsafe(get_main_ref_store(repo), ref.buf,
+					  RESOLVE_REF_READING, oid, NULL);
+	strbuf_release(&ref);
+	return found;
+}
+
+/*
+ * Resolve the strand a command acts on: an explicit positional <id>, else
+ * --strand <id>, else inference from HEAD.  Dies with a clear message when
+ * the strand cannot be resolved.
+ */
+static char *resolve_strand(struct repository *repo, const char *positional,
+			    const char *opt_strand)
+{
+	const char *explicit_id = positional ? positional : opt_strand;
+	struct string_list candidates = STRING_LIST_INIT_DUP;
+	char *id;
+	int n;
+
+	if (explicit_id) {
+		if (!strand_exists(repo, explicit_id))
+			die(_("no such strand: '%s'"), explicit_id);
+		return xstrdup(explicit_id);
+	}
+
+	n = strand_infer_from_head(repo, &candidates);
+	if (n == 0) {
+		string_list_clear(&candidates, 0);
+		die(_("not in a strand; use <id> or --strand"));
+	}
+	if (n > 1) {
+		struct strbuf list = STRBUF_INIT;
+		size_t i;
+		for (i = 0; i < candidates.nr; i++)
+			strbuf_addf(&list, "%s%s", i ? ", " : "",
+				    candidates.items[i].string);
+		die(_("ambiguous strand; candidates: %s"), list.buf);
+	}
+	id = xstrdup(candidates.items[0].string);
+	string_list_clear(&candidates, 0);
+	return id;
+}
+
+static char *slugify(const char *name)
+{
+	struct strbuf sb = STRBUF_INIT;
+	int prev_dash = 1; /* trims leading dashes */
+
+	for (; name && *name; name++) {
+		int c = *name;
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			strbuf_addch(&sb, c);
+			prev_dash = 0;
+		} else if (c >= 'A' && c <= 'Z') {
+			strbuf_addch(&sb, c - 'A' + 'a');
+			prev_dash = 0;
+		} else if (!prev_dash) {
+			strbuf_addch(&sb, '-');
+			prev_dash = 1;
+		}
+	}
+	while (sb.len && sb.buf[sb.len - 1] == '-')
+		strbuf_setlen(&sb, sb.len - 1);
+	if (!sb.len)
+		strbuf_addstr(&sb, "strand");
+	return strbuf_detach(&sb, NULL);
+}
+
+static char *generate_id(struct repository *repo, const char *name)
+{
+	char *base = slugify(name);
+	char *id = xstrdup(base);
+	int counter = 1;
+
+	while (strand_exists(repo, id)) {
+		free(id);
+		id = xstrfmt("%s-%d", base, ++counter);
+	}
+	free(base);
+	return id;
+}
+
+static int subcmd_new(int argc, const char **argv, const char *prefix,
+		      struct repository *repo)
+{
+	char *target = NULL, *branch = NULL, *id = NULL;
+	const char *opt_target = NULL, *opt_id = NULL, *opt_name = NULL;
+	const char *opt_branch = NULL, *opt_message = NULL, *opt_remote = NULL;
+	struct string_list intents = STRING_LIST_INIT_DUP;
+	struct string_list fragments = STRING_LIST_INIT_DUP;
+	struct strbuf frag = STRBUF_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct object_id target_oid, branch_oid, meta_oid;
+	struct strbuf ref = STRBUF_INIT;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING('t', "target", &opt_target, N_("branch"),
+			   N_("merges-to target branch")),
+		OPT_STRING(0, "id", &opt_id, N_("id"), N_("explicit strand id")),
+		OPT_STRING('n', "name", &opt_name, N_("name"),
+			   N_("human-readable name")),
+		OPT_STRING('b', "branch", &opt_branch, N_("branch"),
+			   N_("root branch to seed the forest")),
+		OPT_STRING_LIST(0, "intent", &intents, N_("path"),
+				N_("reference an intent the strand owns")),
+		OPT_STRING('m', "message", &opt_message, N_("md"),
+			   N_("opening conversation message")),
+		OPT_STRING(0, "remote", &opt_remote, N_("name"),
+			   N_("also push the new namespace to this remote")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would be created; write nothing")),
+		OPT_END()
+	};
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands new takes no positional arguments"));
+
+	/* id: explicit and validated, or generated from the name. */
+	if (opt_id) {
+		if (strand_id_valid(opt_id))
+			die(_("invalid strand id: '%s'"), opt_id);
+		id = xstrdup(opt_id);
+	} else if (opt_name) {
+		id = generate_id(repo, opt_name);
+	} else {
+		die(_("provide --id or --name"));
+	}
+	if (strand_exists(repo, id))
+		die(_("strand '%s' already exists"), id);
+
+	/* target: explicit or the repository's default branch. */
+	target = opt_target ? xstrdup(opt_target)
+			    : repo_default_branch_name(repo, 0);
+	if (!target || !branch_tip(repo, target, &target_oid))
+		die(_("target '%s' is not a branch"), target ? target : "");
+
+	/* root branch: explicit or the current HEAD branch. */
+	branch = opt_branch ? xstrdup(opt_branch) : head_branch(repo);
+	if (!branch)
+		die(_("no root branch: detached HEAD, pass --branch"));
+	if (!branch_tip(repo, branch, &branch_oid))
+		die(_("--branch '%s' does not resolve"), branch);
+
+	/* root manifest fragment. */
+	strand_branch_fragment_write(&frag, NULL, "root");
+	string_list_append(&fragments, branch)->util = strbuf_detach(&frag, NULL);
+
+	strand_write_meta(repo, id, opt_name, &intents, &fragments, NULL,
+			  &meta_oid);
+
+	strand_ref_for(&ref, id, target);
+	strand_plan_create(&plan, ref.buf, &target_oid);
+	strand_ref_head(&ref, id, branch);
+	strand_plan_create(&plan, ref.buf, &branch_oid);
+	strand_ref_meta(&ref, id);
+	strand_plan_create(&plan, ref.buf, &meta_oid);
+
+	if (dry_run)
+		strand_plan_print(&plan);
+	else
+		strand_plan_commit(repo, &plan, "strands: new");
+
+	printf("%s\n", id);
+
+	strand_plan_release(&plan);
+	strbuf_release(&ref);
+	strbuf_release(&frag);
+	if (fragments.nr)
+		free(fragments.items[0].util);
+	string_list_clear(&fragments, 0);
+	string_list_clear(&intents, 0);
+	free(id);
+	free(target);
+	free(branch);
+	return 0;
+}
+
+static int subcmd_show(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	const char *positional;
+	struct strand s = STRAND_INIT;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	positional = argc ? argv[0] : NULL;
+
+	id = resolve_strand(repo, positional, opt_strand);
+	if (strand_load(repo, id, &s))
+		die(_("unable to load strand '%s'"), id);
+
+	printf("strand %s\n", s.id);
+	if (s.target)
+		printf("target %s\n", s.target);
+	printf("branches %"PRIuMAX"\n", (uintmax_t)s.branches_nr);
+
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+int cmd_strands(int argc, const char **argv, const char *prefix,
+		struct repository *repo)
+{
+	parse_opt_subcommand_fn *fn = NULL;
+	struct option options[] = {
+		OPT_SUBCOMMAND("new", &fn, subcmd_new),
+		OPT_SUBCOMMAND("show", &fn, subcmd_show),
+		OPT_END()
+	};
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	return fn(argc, argv, prefix, repo);
+}
