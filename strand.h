@@ -147,52 +147,60 @@ void strand_plan_commit(struct repository *repo,
 			const char *reflog_msg);
 
 /*
- * Build the meta commit for a strand from its manifest and branch fragments,
- * writing the resulting commit oid into `out_meta`.  `parent_meta` chains the
- * meta history (NULL for the first meta commit).  Dies on failure.
- */
-void strand_write_meta(struct repository *repo,
-		       const char *id, const char *name,
-		       const struct string_list *intents,
-		       const struct string_list *branch_fragments,
-		       const struct object_id *parent_meta,
-		       struct object_id *out_meta);
-
-/*
- * The editable payload of a strand's meta commit: the manifest fields plus one
- * fragment per forest branch.  This is the read side of the read-modify-write
- * cycle the shaping commands use; a rewrite preserves untouched fragments
- * byte-for-byte so concurrent writers union cleanly.
+ * The editable payload of a strand's meta commit.  It carries the manifest
+ * fields (id, name, intent-path references) plus every non-manifest tree path
+ * (branches/<branch> fragments, conversation/<xx>/<rest> messages, and
+ * intents/<path> documents) as path->content entries.  This is the read side
+ * of the read-modify-write cycle the writing commands use; a rewrite preserves
+ * every untouched path byte-for-byte so concurrent writers union cleanly.
+ *
+ * Meta blobs are text (Markdown, TOML, fragments, messages); content is held
+ * as NUL-terminated strings.
  */
 struct strand_meta {
 	char *id;
 	char *name;
-	struct string_list intents;	/* DUP */
-	struct string_list fragments;	/* DUP; item->util = char* content (owned) */
+	struct string_list intents;	/* DUP: intent-path references */
+	struct string_list entries;	/* DUP; item->util = char* content (owned);
+					   excludes strand.toml */
 };
 
 #define STRAND_META_INIT { \
 	.intents = STRING_LIST_INIT_DUP, \
-	.fragments = STRING_LIST_INIT_DUP, \
+	.entries = STRING_LIST_INIT_DUP, \
 }
 
 void strand_meta_init(struct strand_meta *m);
 void strand_meta_release(struct strand_meta *m);
 
 /*
- * Load the editable meta payload for a loaded strand.  Reads the manifest and
- * one fragment per branch mirror.  Returns 0 on success, -1 if the strand has
- * no meta commit.
+ * Load the editable meta payload for a loaded strand: parse the manifest and
+ * read every other blob in the meta tree.  Returns 0 on success, -1 if the
+ * strand has no meta commit.
  */
 int strand_meta_load(struct repository *repo, const struct strand *s,
 		     struct strand_meta *out);
 
-/* Insert or replace the fragment for `branch`. */
+/* Insert or replace the blob at `path`. */
+void strand_meta_set_path(struct strand_meta *m, const char *path,
+			  const char *content);
+
+/* Return the content at `path`, or NULL. */
+const char *strand_meta_get_path(const struct strand_meta *m, const char *path);
+
+/* Return 1 if `path` is present. */
+int strand_meta_has_path(const struct strand_meta *m, const char *path);
+
+/* Insert or replace the fragment for `branch` (branches/<branch>). */
 void strand_meta_set_fragment(struct strand_meta *m, const char *branch,
 			      const char *content);
 
 /* Remove the fragment for `branch`; returns 1 if one was removed. */
 int strand_meta_remove_fragment(struct strand_meta *m, const char *branch);
+
+/* Return the fragment content for `branch`, or NULL. */
+const char *strand_meta_fragment(const struct strand_meta *m,
+				 const char *branch);
 
 /* Rewrite the meta commit from the payload, chaining onto `parent_meta`. */
 void strand_meta_write(struct repository *repo, const struct strand_meta *m,
@@ -208,5 +216,66 @@ char *strand_fragment_parent(const char *content);
 int strand_branch_merged(struct repository *repo,
 			 const struct object_id *branch_tip,
 			 const struct object_id *target_tip);
+
+/*
+ * The conversation: an append-only set of immutable per-message objects keyed
+ * by Message-ID, projected to mboxrd on read.  Threading is carried by
+ * In-Reply-To/References; rendering order derives from those and Date, never
+ * from storage order.
+ */
+struct strand_message {
+	char *path;		/* conversation/<xx>/<rest> */
+	char *from;
+	char *date;		/* RFC2822 */
+	timestamp_t timestamp;	/* parsed from Date, for ordering */
+	char *subject;
+	char *msgid;
+	char *in_reply_to;
+	char *references;
+	char *about;
+	char *body;
+	int depth;		/* thread depth, filled by thread_sort */
+};
+
+struct strand_messages {
+	struct strand_message *items;
+	size_t nr, alloc;
+};
+
+#define STRAND_MESSAGES_INIT { 0 }
+
+void strand_messages_release(struct strand_messages *msgs);
+
+/* Parse every conversation/ entry in the meta payload into `out`. */
+void strand_messages_collect(const struct strand_meta *m,
+			     struct strand_messages *out);
+
+/*
+ * Reorder `msgs` into threaded order (parent before children; siblings and
+ * roots by timestamp then Message-ID) and fill each message's `depth`.
+ */
+void strand_messages_thread_sort(struct strand_messages *msgs);
+
+/* Find a message by Message-ID, or NULL. */
+struct strand_message *strand_messages_find(struct strand_messages *msgs,
+					    const char *msgid);
+
+/*
+ * Format an immutable message blob (headers then a blank line then body) and
+ * derive its Message-ID and conversation/<xx>/<rest> fanout path from a content
+ * hash.  `in_reply_to`, `references`, and `about` may be NULL.
+ */
+void strand_message_format(struct repository *repo, const char *strand_id,
+			   const char *from, const char *date,
+			   const char *subject, const char *in_reply_to,
+			   const char *references, const char *about,
+			   const char *body, struct strbuf *out_blob,
+			   struct strbuf *out_msgid, struct strbuf *out_path);
+
+/*
+ * Project `msgs` (which the caller has thread-sorted) into a byte-stable,
+ * reverse-decodable mboxrd document appended to `out`.
+ */
+void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out);
 
 #endif /* STRAND_H */

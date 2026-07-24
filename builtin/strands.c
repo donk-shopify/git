@@ -3,7 +3,9 @@
  */
 
 #include "builtin.h"
+#include "date.h"
 #include "gettext.h"
+#include "ident.h"
 #include "parse-options.h"
 #include "refs.h"
 #include "repository.h"
@@ -18,6 +20,7 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands rm [<id>] [--force] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
 	N_("(EXPERIMENTAL!) git strands show [<id>] [--strand <id>]"),
 	NULL
 };
@@ -47,6 +50,33 @@ static int branch_tip(struct repository *repo, const char *branch,
 					  RESOLVE_REF_READING, oid, NULL);
 	strbuf_release(&ref);
 	return found;
+}
+
+/* "Name <email>" from the configured identity, for a message From header. */
+static char *author_ident(void)
+{
+	return xstrfmt("%s <%s>", ident_default_name(), ident_default_email());
+}
+
+/* An RFC2822 timestamp for now, in UTC for stability. */
+static char *message_date(void)
+{
+	return xstrdup(show_date(time(NULL), 0, DATE_MODE(RFC2822)));
+}
+
+/* The first non-empty line of `body`, used as a default Subject. */
+static void first_body_line(const char *body, struct strbuf *out)
+{
+	const char *p = body;
+	const char *eol;
+
+	while (*p == '\n')
+		p++;
+	eol = strchrnul(p, '\n');
+	strbuf_add(out, p, eol - p);
+	strbuf_trim(out);
+	if (!out->len)
+		strbuf_addstr(out, "(no subject)");
 }
 
 /*
@@ -132,10 +162,11 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	const char *opt_target = NULL, *opt_id = NULL, *opt_name = NULL;
 	const char *opt_branch = NULL, *opt_message = NULL, *opt_remote = NULL;
 	struct string_list intents = STRING_LIST_INIT_DUP;
-	struct string_list fragments = STRING_LIST_INIT_DUP;
+	struct strand_meta meta = STRAND_META_INIT;
 	struct strbuf frag = STRBUF_INIT;
 	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
 	struct object_id target_oid, branch_oid, meta_oid;
+	size_t i;
 	struct strbuf ref = STRBUF_INIT;
 	int dry_run = 0;
 	struct option options[] = {
@@ -187,12 +218,36 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	if (!branch_tip(repo, branch, &branch_oid))
 		die(_("--branch '%s' does not resolve"), branch);
 
-	/* root manifest fragment. */
-	strand_branch_fragment_write(&frag, NULL, "root");
-	string_list_append(&fragments, branch)->util = strbuf_detach(&frag, NULL);
+	/* Assemble the initial meta payload: root fragment + optional message. */
+	meta.id = xstrdup(id);
+	meta.name = opt_name ? xstrdup(opt_name) : NULL;
+	for (i = 0; i < intents.nr; i++)
+		string_list_append(&meta.intents, intents.items[i].string);
 
-	strand_write_meta(repo, id, opt_name, &intents, &fragments, NULL,
-			  &meta_oid);
+	strand_branch_fragment_write(&frag, NULL, "root");
+	strand_meta_set_fragment(&meta, branch, frag.buf);
+
+	if (opt_message) {
+		struct strbuf blob = STRBUF_INIT, msgid = STRBUF_INIT;
+		struct strbuf path = STRBUF_INIT, subject = STRBUF_INIT;
+		char *from = author_ident();
+		char *date = message_date();
+
+		first_body_line(opt_message, &subject);
+		strand_message_format(repo, id, from, date, subject.buf, NULL,
+				      NULL, NULL, opt_message, &blob, &msgid,
+				      &path);
+		strand_meta_set_path(&meta, path.buf, blob.buf);
+
+		strbuf_release(&blob);
+		strbuf_release(&msgid);
+		strbuf_release(&path);
+		strbuf_release(&subject);
+		free(from);
+		free(date);
+	}
+
+	strand_meta_write(repo, &meta, NULL, &meta_oid);
 
 	strand_ref_for(&ref, id, target);
 	strand_plan_create(&plan, ref.buf, &target_oid);
@@ -211,9 +266,7 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	strand_plan_release(&plan);
 	strbuf_release(&ref);
 	strbuf_release(&frag);
-	if (fragments.nr)
-		free(fragments.items[0].util);
-	string_list_clear(&fragments, 0);
+	strand_meta_release(&meta);
 	string_list_clear(&intents, 0);
 	free(id);
 	free(target);
@@ -335,8 +388,9 @@ static int branch_rm(int argc, const char **argv, const char *prefix,
 	if (!b)
 		die(_("branch '%s' is not in the strand"), branch);
 
-	for (i = 0; i < meta.fragments.nr; i++) {
-		char *parent = strand_fragment_parent(meta.fragments.items[i].util);
+	for (i = 0; i < s.branches_nr; i++) {
+		const char *fc = strand_meta_fragment(&meta, s.branches[i].name);
+		char *parent = fc ? strand_fragment_parent(fc) : NULL;
 		int is_child = parent && !strcmp(parent, branch);
 		free(parent);
 		if (is_child)
@@ -409,10 +463,9 @@ static int branch_reparent(int argc, const char **argv, const char *prefix,
 
 	/* Walking up from the new parent must not reach the branch. */
 	walk = xstrdup(opt_onto);
-	for (guard = 0; guard <= meta.fragments.nr; guard++) {
-		struct string_list_item *it =
-			string_list_lookup(&meta.fragments, walk);
-		char *parent = it ? strand_fragment_parent(it->util) : NULL;
+	for (guard = 0; guard <= meta.entries.nr; guard++) {
+		const char *fc = strand_meta_fragment(&meta, walk);
+		char *parent = fc ? strand_fragment_parent(fc) : NULL;
 		if (!parent)
 			break;
 		if (!strcmp(parent, branch)) {
@@ -447,7 +500,7 @@ static int branch_reparent(int argc, const char **argv, const char *prefix,
 	return 0;
 }
 
-static void print_tree(struct strand_meta *meta, struct string_list *all,
+static void print_tree(const struct strand_meta *meta, struct string_list *all,
 		       const char *branch, int depth)
 {
 	size_t i;
@@ -459,9 +512,8 @@ static void print_tree(struct strand_meta *meta, struct string_list *all,
 
 	for (i = 0; i < all->nr; i++) {
 		const char *cand = all->items[i].string;
-		struct string_list_item *it =
-			string_list_lookup(&meta->fragments, cand);
-		char *parent = it ? strand_fragment_parent(it->util) : NULL;
+		const char *fc = strand_meta_fragment(meta, cand);
+		char *parent = fc ? strand_fragment_parent(fc) : NULL;
 		if (parent && !strcmp(parent, branch))
 			print_tree(meta, all, cand, depth + 1);
 		free(parent);
@@ -502,11 +554,10 @@ static int branch_list(int argc, const char **argv, const char *prefix,
 	} else {
 		for (i = 0; i < all.nr; i++) {
 			const char *cand = all.items[i].string;
-			struct string_list_item *it =
-				string_list_lookup(&meta.fragments, cand);
-			char *parent = it ? strand_fragment_parent(it->util) : NULL;
+			const char *fc = strand_meta_fragment(&meta, cand);
+			char *parent = fc ? strand_fragment_parent(fc) : NULL;
 			int is_root = !parent ||
-				      !string_list_lookup(&meta.fragments, parent);
+				      !strand_meta_fragment(&meta, parent);
 			free(parent);
 			if (is_root)
 				print_tree(&meta, &all, cand, 0);
@@ -664,6 +715,273 @@ static int subcmd_rm(int argc, const char **argv, const char *prefix,
 	return 0;
 }
 
+static int talk_say(int argc, const char **argv, const char *prefix,
+		    struct repository *repo)
+{
+	const char *opt_message = NULL, *opt_file = NULL, *opt_in_reply_to = NULL;
+	const char *opt_about = NULL, *opt_subject = NULL, *opt_strand = NULL;
+	int dry_run = 0;
+	struct option options[] = {
+		OPT_STRING('m', "message", &opt_message, N_("md"),
+			   N_("message body")),
+		OPT_STRING('F', "file", &opt_file, N_("path"),
+			   N_("read the message body from a file")),
+		OPT_STRING(0, "in-reply-to", &opt_in_reply_to, N_("msg-id"),
+			   N_("thread this message under another")),
+		OPT_STRING(0, "about", &opt_about, N_("ref"),
+			   N_("branch, commit, or path:line the message is about")),
+		OPT_STRING(0, "subject", &opt_subject, N_("subject"),
+			   N_("message subject (defaults to the first body line)")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "dry-run", &dry_run,
+			 N_("print the refs that would change; write nothing")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_ref_plan plan = STRAND_REF_PLAN_INIT;
+	struct strbuf bodybuf = STRBUF_INIT, subject = STRBUF_INIT;
+	struct strbuf blob = STRBUF_INIT, msgid = STRBUF_INIT, path = STRBUF_INIT;
+	struct strbuf ref = STRBUF_INIT;
+	char *from = NULL, *date = NULL, *references = NULL, *id = NULL;
+	const char *body;
+	struct object_id new_meta;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands talk say takes no positional arguments"));
+	if (opt_message && opt_file)
+		die(_("use only one of --message or --file"));
+	if (!opt_message && !opt_file)
+		die(_("provide --message or --file"));
+
+	if (opt_file) {
+		if (strbuf_read_file(&bodybuf, opt_file, 0) < 0)
+			die_errno(_("unable to read '%s'"), opt_file);
+		body = bodybuf.buf;
+	} else {
+		body = opt_message;
+	}
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+
+	if (opt_in_reply_to) {
+		struct strand_messages msgs = STRAND_MESSAGES_INIT;
+		struct strand_message *parent;
+		strand_messages_collect(&meta, &msgs);
+		parent = strand_messages_find(&msgs, opt_in_reply_to);
+		if (!parent)
+			die(_("unknown message '%s'"), opt_in_reply_to);
+		if (parent->references)
+			references = xstrfmt("%s %s", parent->references,
+					     opt_in_reply_to);
+		else
+			references = xstrdup(opt_in_reply_to);
+		strand_messages_release(&msgs);
+	}
+
+	if (opt_subject)
+		strbuf_addstr(&subject, opt_subject);
+	else
+		first_body_line(body, &subject);
+
+	from = author_ident();
+	date = message_date();
+	strand_message_format(repo, id, from, date, subject.buf,
+			      opt_in_reply_to, references, opt_about, body,
+			      &blob, &msgid, &path);
+
+	if (!strand_meta_has_path(&meta, path.buf)) {
+		strand_meta_set_path(&meta, path.buf, blob.buf);
+		strand_meta_write(repo, &meta, &s.meta_oid, &new_meta);
+		strand_ref_meta(&ref, id);
+		strand_plan_update(&plan, ref.buf, &new_meta, &s.meta_oid);
+		if (dry_run)
+			strand_plan_print(&plan);
+		else
+			strand_plan_commit(repo, &plan, "strands: talk say");
+	}
+
+	printf("%s\n", msgid.buf);
+
+	strand_plan_release(&plan);
+	strbuf_release(&bodybuf);
+	strbuf_release(&subject);
+	strbuf_release(&blob);
+	strbuf_release(&msgid);
+	strbuf_release(&path);
+	strbuf_release(&ref);
+	free(from);
+	free(date);
+	free(references);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static void collect_sorted_messages(struct repository *repo, const char *id,
+				    struct strand *s, struct strand_meta *meta,
+				    struct strand_messages *msgs)
+{
+	load_strand_or_die(repo, id, s);
+	load_meta_or_die(repo, s, meta);
+	strand_messages_collect(meta, msgs);
+	strand_messages_thread_sort(msgs);
+}
+
+static int talk_mbox(int argc, const char **argv, const char *prefix,
+		     struct repository *repo)
+{
+	const char *opt_output = NULL, *opt_strand = NULL;
+	struct option options[] = {
+		OPT_STRING('o', "output", &opt_output, N_("path"),
+			   N_("write the mbox to a file instead of stdout")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_messages msgs = STRAND_MESSAGES_INIT;
+	struct strbuf out = STRBUF_INIT;
+	char *id;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands talk mbox takes no positional arguments"));
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	collect_sorted_messages(repo, id, &s, &meta, &msgs);
+	strand_mbox_write(&msgs, &out);
+
+	if (opt_output)
+		write_file_buf(opt_output, out.buf, out.len);
+	else
+		fwrite(out.buf, 1, out.len, stdout);
+
+	strbuf_release(&out);
+	strand_messages_release(&msgs);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int talk_log(int argc, const char **argv, const char *prefix,
+		    struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	int oneline = 0;
+	struct option options[] = {
+		OPT_BOOL(0, "oneline", &oneline, N_("one line per message")),
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_messages msgs = STRAND_MESSAGES_INIT;
+	char *id;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc)
+		die(_("git strands talk log takes no positional arguments"));
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	collect_sorted_messages(repo, id, &s, &meta, &msgs);
+
+	for (i = 0; i < msgs.nr; i++) {
+		const struct strand_message *m = &msgs.items[i];
+		int pad = m->depth * 2;
+		if (oneline)
+			printf("%*s%s %s\n", pad, "", m->msgid ? m->msgid : "",
+			       m->subject ? m->subject : "");
+		else
+			printf("%*s* %s (%s, %s)\n", pad, "",
+			       m->subject ? m->subject : "",
+			       m->from ? m->from : "",
+			       m->date ? m->date : "");
+	}
+
+	strand_messages_release(&msgs);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int talk_thread(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct strand_messages msgs = STRAND_MESSAGES_INIT;
+	const char *want;
+	char *id;
+	size_t i, start = 0;
+	int found = 0, root_depth = 0;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands talk thread takes one message id"));
+	want = argv[0];
+
+	id = resolve_strand(repo, NULL, opt_strand);
+	collect_sorted_messages(repo, id, &s, &meta, &msgs);
+
+	for (i = 0; i < msgs.nr; i++)
+		if (msgs.items[i].msgid && !strcmp(msgs.items[i].msgid, want)) {
+			start = i;
+			root_depth = msgs.items[i].depth;
+			found = 1;
+			break;
+		}
+	if (!found)
+		die(_("unknown message '%s'"), want);
+
+	/* The DFS order emits a subtree contiguously. */
+	for (i = start; i < msgs.nr; i++) {
+		const struct strand_message *m = &msgs.items[i];
+		if (i > start && m->depth <= root_depth)
+			break;
+		printf("%*s* %s (%s)\n", (m->depth - root_depth) * 2, "",
+		       m->subject ? m->subject : "", m->msgid ? m->msgid : "");
+	}
+
+	strand_messages_release(&msgs);
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return 0;
+}
+
+static int subcmd_talk(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	parse_opt_subcommand_fn *fn = NULL;
+	struct option options[] = {
+		OPT_SUBCOMMAND("say", &fn, talk_say),
+		OPT_SUBCOMMAND("log", &fn, talk_log),
+		OPT_SUBCOMMAND("mbox", &fn, talk_mbox),
+		OPT_SUBCOMMAND("thread", &fn, talk_thread),
+		OPT_END()
+	};
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	return fn(argc, argv, prefix, repo);
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
@@ -703,6 +1021,7 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("branch", &fn, subcmd_branch),
 		OPT_SUBCOMMAND("retarget", &fn, subcmd_retarget),
 		OPT_SUBCOMMAND("rm", &fn, subcmd_rm),
+		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
 		OPT_END()
 	};

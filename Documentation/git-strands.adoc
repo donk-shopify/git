@@ -15,6 +15,7 @@ SYNOPSIS
 (EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
 (EXPERIMENTAL!) 'git strands rm' [<id>] [--force] [--dry-run]
+(EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
 (EXPERIMENTAL!) 'git strands show' [<id>] [--strand <id>]
 
 DESCRIPTION
@@ -66,6 +67,20 @@ retarget --to <branch>::
 rm [<id>]::
 	Delete every ref under a strand. Refuses unmerged branches without
 	`--force`.
+
+talk say [--message <md> | --file <path>]::
+	Append one immutable message to the conversation. `--in-reply-to`
+	threads it; `--about` records the branch, commit, or `path:line` it
+	concerns; `--subject` defaults to the first body line.
+
+talk log [--oneline]::
+	Render the conversation in threaded order.
+
+talk mbox [--output <path>]::
+	Project the conversation to a byte-stable, reverse-decodable mboxrd file.
+
+talk thread <msg-id>::
+	Render one message and its replies.
 
 show::
 	Print a strand's id, target, and branch count.

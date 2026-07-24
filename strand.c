@@ -11,6 +11,9 @@
 #include "commit-reach.h"
 #include "tree-walk.h"
 #include "cache-tree.h"
+#include "date.h"
+#include "object-file.h"
+#include "wrapper.h"
 #include "read-cache-ll.h"
 #include "tree.h"
 
@@ -414,16 +417,19 @@ static void index_add_blob(struct repository *repo, struct index_state *istate,
 		die(_("unable to add '%s' to the strand meta tree"), path);
 }
 
-void strand_write_meta(struct repository *repo,
-		       const char *id, const char *name,
-		       const struct string_list *intents,
-		       const struct string_list *branch_fragments,
-		       const struct object_id *parent_meta,
-		       struct object_id *out_meta)
+/*
+ * Build a meta commit: strand.toml derived from the manifest fields, plus one
+ * blob per `entries` path (path -> content).  Chains onto `parent_meta`.
+ */
+static void build_meta_tree(struct repository *repo, const char *id,
+			    const char *name,
+			    const struct string_list *intents,
+			    const struct string_list *entries,
+			    const struct object_id *parent_meta,
+			    struct object_id *out_meta)
 {
 	struct index_state istate = INDEX_STATE_INIT(repo);
 	struct strbuf manifest = STRBUF_INIT;
-	struct strbuf path = STRBUF_INIT;
 	struct tree *tree;
 	struct commit_list *parents = NULL;
 	size_t i;
@@ -431,13 +437,10 @@ void strand_write_meta(struct repository *repo,
 	strand_manifest_write(&manifest, id, name, intents);
 	index_add_blob(repo, &istate, "strand.toml", manifest.buf, manifest.len);
 
-	for (i = 0; branch_fragments && i < branch_fragments->nr; i++) {
-		const char *branch = branch_fragments->items[i].string;
-		const char *content = branch_fragments->items[i].util;
-
-		strbuf_reset(&path);
-		strbuf_addf(&path, "branches/%s", branch);
-		index_add_blob(repo, &istate, path.buf, content, strlen(content));
+	for (i = 0; entries && i < entries->nr; i++) {
+		const char *path = entries->items[i].string;
+		const char *content = entries->items[i].util;
+		index_add_blob(repo, &istate, path, content, strlen(content));
 	}
 
 	tree = write_in_core_index_as_tree(repo, &istate);
@@ -457,7 +460,6 @@ void strand_write_meta(struct repository *repo,
 
 	commit_list_free(parents);
 	strbuf_release(&manifest);
-	strbuf_release(&path);
 	release_index(&istate);
 }
 
@@ -474,7 +476,7 @@ void strand_meta_release(struct strand_meta *m)
 	free(m->id);
 	free(m->name);
 	string_list_clear(&m->intents, 0);
-	string_list_clear(&m->fragments, 1); /* frees util (fragment content) */
+	string_list_clear(&m->entries, 1); /* frees util (blob content) */
 	strand_meta_init(m);
 }
 
@@ -540,12 +542,45 @@ static void manifest_parse(const char *buf, char **name,
 	string_list_clear(&lines, 0);
 }
 
+/* Recursively read every blob (except strand.toml) into `out` (path->content). */
+static void read_all_blobs(struct repository *repo,
+			   const struct object_id *tree_oid,
+			   struct strbuf *prefix, struct string_list *out)
+{
+	struct tree *tree = lookup_tree(repo, tree_oid);
+	struct tree_desc desc;
+	struct name_entry entry;
+
+	if (!tree || repo_parse_tree(repo, tree))
+		return;
+	init_tree_desc(&desc, &tree->object.oid, tree->buffer, tree->size);
+	while (tree_entry(&desc, &entry)) {
+		size_t base = prefix->len;
+
+		strbuf_addstr(prefix, entry.path);
+		if (S_ISDIR(entry.mode)) {
+			strbuf_addch(prefix, '/');
+			read_all_blobs(repo, &entry.oid, prefix, out);
+		} else if (strcmp(prefix->buf, "strand.toml")) {
+			enum object_type type;
+			size_t size;
+			void *buf = odb_read_object(repo->objects, &entry.oid,
+						   &type, &size);
+			if (buf && type == OBJ_BLOB)
+				string_list_insert(out, prefix->buf)->util =
+					xmemdupz(buf, size);
+			free(buf);
+		}
+		strbuf_setlen(prefix, base);
+	}
+}
+
 int strand_meta_load(struct repository *repo, const struct strand *s,
 		     struct strand_meta *out)
 {
 	struct strbuf blob = STRBUF_INIT;
-	struct strbuf path = STRBUF_INIT;
-	size_t i;
+	struct strbuf prefix = STRBUF_INIT;
+	struct commit *c;
 
 	if (!s->have_meta)
 		return -1;
@@ -556,48 +591,82 @@ int strand_meta_load(struct repository *repo, const struct strand *s,
 	if (!read_commit_blob(repo, &s->meta_oid, "strand.toml", &blob))
 		manifest_parse(blob.buf, &out->name, &out->intents);
 
-	for (i = 0; i < s->branches_nr; i++) {
-		const char *branch = s->branches[i].name;
-		strbuf_reset(&blob);
-		strbuf_reset(&path);
-		strbuf_addf(&path, "branches/%s", branch);
-		if (!read_commit_blob(repo, &s->meta_oid, path.buf, &blob))
-			string_list_insert(&out->fragments, branch)->util =
-				xstrdup(blob.buf);
-	}
+	c = lookup_commit(repo, &s->meta_oid);
+	if (c && !repo_parse_commit(repo, c))
+		read_all_blobs(repo, get_commit_tree_oid(c), &prefix,
+			       &out->entries);
 
 	strbuf_release(&blob);
-	strbuf_release(&path);
+	strbuf_release(&prefix);
 	return 0;
 }
 
-void strand_meta_set_fragment(struct strand_meta *m, const char *branch,
-			      const char *content)
+void strand_meta_set_path(struct strand_meta *m, const char *path,
+			  const char *content)
 {
-	struct string_list_item *it = string_list_lookup(&m->fragments, branch);
+	struct string_list_item *it = string_list_lookup(&m->entries, path);
 
 	if (it) {
 		free(it->util);
 		it->util = xstrdup(content);
 	} else {
-		string_list_insert(&m->fragments, branch)->util = xstrdup(content);
+		string_list_insert(&m->entries, path)->util = xstrdup(content);
 	}
+}
+
+const char *strand_meta_get_path(const struct strand_meta *m, const char *path)
+{
+	struct string_list_item *it =
+		string_list_lookup((struct string_list *)&m->entries, path);
+	return it ? it->util : NULL;
+}
+
+int strand_meta_has_path(const struct strand_meta *m, const char *path)
+{
+	return strand_meta_get_path(m, path) != NULL;
+}
+
+void strand_meta_set_fragment(struct strand_meta *m, const char *branch,
+			      const char *content)
+{
+	struct strbuf path = STRBUF_INIT;
+	strbuf_addf(&path, "branches/%s", branch);
+	strand_meta_set_path(m, path.buf, content);
+	strbuf_release(&path);
 }
 
 int strand_meta_remove_fragment(struct strand_meta *m, const char *branch)
 {
-	if (!string_list_lookup(&m->fragments, branch))
-		return 0;
-	string_list_remove(&m->fragments, branch, 1);
-	return 1;
+	struct strbuf path = STRBUF_INIT;
+	int removed = 0;
+
+	strbuf_addf(&path, "branches/%s", branch);
+	if (string_list_lookup(&m->entries, path.buf)) {
+		string_list_remove(&m->entries, path.buf, 1);
+		removed = 1;
+	}
+	strbuf_release(&path);
+	return removed;
+}
+
+const char *strand_meta_fragment(const struct strand_meta *m,
+				 const char *branch)
+{
+	struct strbuf path = STRBUF_INIT;
+	const char *content;
+
+	strbuf_addf(&path, "branches/%s", branch);
+	content = strand_meta_get_path(m, path.buf);
+	strbuf_release(&path);
+	return content;
 }
 
 void strand_meta_write(struct repository *repo, const struct strand_meta *m,
 		       const struct object_id *parent_meta,
 		       struct object_id *out_meta)
 {
-	strand_write_meta(repo, m->id, m->name, &m->intents, &m->fragments,
-			  parent_meta, out_meta);
+	build_meta_tree(repo, m->id, m->name, &m->intents, &m->entries,
+			parent_meta, out_meta);
 }
 
 char *strand_fragment_parent(const char *content)
@@ -631,4 +700,336 @@ int strand_branch_merged(struct repository *repo,
 	    repo_parse_commit(repo, branch) || repo_parse_commit(repo, target))
 		return 0;
 	return repo_in_merge_bases(repo, branch, target);
+}
+
+/* ---- The conversation: messages, threading, and mboxrd projection ---- */
+
+#define HDR_IS(p, klen, name) \
+	((klen) == strlen(name) && !strncasecmp((p), (name), (klen)))
+
+void strand_messages_release(struct strand_messages *msgs)
+{
+	size_t i;
+
+	for (i = 0; i < msgs->nr; i++) {
+		struct strand_message *m = &msgs->items[i];
+		free(m->path);
+		free(m->from);
+		free(m->date);
+		free(m->subject);
+		free(m->msgid);
+		free(m->in_reply_to);
+		free(m->references);
+		free(m->about);
+		free(m->body);
+	}
+	free(msgs->items);
+	msgs->items = NULL;
+	msgs->nr = msgs->alloc = 0;
+}
+
+static void parse_message(const char *path, const char *text,
+			  struct strand_message *out)
+{
+	const char *body_split = strstr(text, "\n\n");
+	const char *hdr_end = body_split ? body_split : text + strlen(text);
+	const char *p = text;
+
+	memset(out, 0, sizeof(*out));
+	out->path = xstrdup(path);
+
+	while (p < hdr_end) {
+		const char *eol = memchr(p, '\n', hdr_end - p);
+		size_t len = eol ? (size_t)(eol - p) : (size_t)(hdr_end - p);
+		const char *colon = memchr(p, ':', len);
+
+		if (colon) {
+			size_t klen = colon - p;
+			const char *v = colon + 1;
+			size_t vlen;
+			char *val;
+
+			while (v < p + len && *v == ' ')
+				v++;
+			vlen = (p + len) - v;
+			val = xstrndup(v, vlen);
+
+			if (HDR_IS(p, klen, "From"))
+				out->from = val;
+			else if (HDR_IS(p, klen, "Date"))
+				out->date = val;
+			else if (HDR_IS(p, klen, "Subject"))
+				out->subject = val;
+			else if (HDR_IS(p, klen, "Message-ID"))
+				out->msgid = val;
+			else if (HDR_IS(p, klen, "In-Reply-To"))
+				out->in_reply_to = val;
+			else if (HDR_IS(p, klen, "References"))
+				out->references = val;
+			else if (HDR_IS(p, klen, "X-Strand-About"))
+				out->about = val;
+			else
+				free(val);
+		}
+		p = eol ? eol + 1 : hdr_end;
+	}
+
+	out->body = xstrdup(body_split ? body_split + 2 : "");
+	if (out->date) {
+		timestamp_t ts;
+		int tz;
+		if (!parse_date_basic(out->date, &ts, &tz))
+			out->timestamp = ts;
+	}
+}
+
+void strand_messages_collect(const struct strand_meta *m,
+			     struct strand_messages *out)
+{
+	size_t i;
+
+	for (i = 0; i < m->entries.nr; i++) {
+		const char *path = m->entries.items[i].string;
+		if (!starts_with(path, "conversation/"))
+			continue;
+		ALLOC_GROW(out->items, out->nr + 1, out->alloc);
+		parse_message(path, m->entries.items[i].util,
+			      &out->items[out->nr]);
+		out->nr++;
+	}
+}
+
+struct strand_message *strand_messages_find(struct strand_messages *msgs,
+					    const char *msgid)
+{
+	size_t i;
+
+	for (i = 0; msgid && i < msgs->nr; i++)
+		if (msgs->items[i].msgid && !strcmp(msgs->items[i].msgid, msgid))
+			return &msgs->items[i];
+	return NULL;
+}
+
+/* Compare two messages by (timestamp, Message-ID) for a stable base order. */
+static int base_less(const struct strand_message *a,
+		     const struct strand_message *b)
+{
+	if (a->timestamp != b->timestamp)
+		return a->timestamp < b->timestamp;
+	return strcmp(a->msgid ? a->msgid : "", b->msgid ? b->msgid : "") < 0;
+}
+
+void strand_messages_thread_sort(struct strand_messages *msgs)
+{
+	size_t n = msgs->nr, i, j, top = 0;
+	size_t *order, *parent, *stack, *seq;
+	int *depth;
+	struct strand_message *tmp;
+
+	if (n < 2 && n) {
+		msgs->items[0].depth = 0;
+		return;
+	}
+	if (!n)
+		return;
+
+	/* base order: selection sort of indices by (timestamp, msgid) */
+	order = xmalloc(n * sizeof(*order));
+	for (i = 0; i < n; i++)
+		order[i] = i;
+	for (i = 0; i < n; i++) {
+		size_t sel = i;
+		for (j = i + 1; j < n; j++)
+			if (base_less(&msgs->items[order[j]],
+				      &msgs->items[order[sel]]))
+				sel = j;
+		if (sel != i) {
+			size_t t = order[i];
+			order[i] = order[sel];
+			order[sel] = t;
+		}
+	}
+
+	/* resolve each message's parent index (or SIZE_MAX for a root) */
+	parent = xmalloc(n * sizeof(*parent));
+	for (i = 0; i < n; i++) {
+		struct strand_message *p =
+			strand_messages_find(msgs, msgs->items[i].in_reply_to);
+		parent[i] = p ? (size_t)(p - msgs->items) : SIZE_MAX;
+	}
+
+	/*
+	 * Depth-first walk: emit roots in base order, then recurse into each
+	 * node's children in base order.  An explicit stack keeps it iterative.
+	 */
+	seq = xmalloc(n * sizeof(*seq));
+	depth = xmalloc(n * sizeof(*depth));
+	stack = xmalloc(n * sizeof(*stack));
+	/* seed the stack with roots in reverse base order so they pop in order */
+	for (i = n; i-- > 0;)
+		if (parent[order[i]] == SIZE_MAX)
+			stack[top++] = order[i];
+	{
+		size_t out = 0;
+		int *d = xcalloc(n, sizeof(*d));
+		while (top) {
+			size_t node = stack[--top];
+			seq[out] = node;
+			depth[out] = d[node];
+			out++;
+			/* push children in reverse base order */
+			for (i = n; i-- > 0;) {
+				size_t cand = order[i];
+				if (parent[cand] == node) {
+					d[cand] = d[node] + 1;
+					stack[top++] = cand;
+				}
+			}
+		}
+		/* any messages unreachable (cyclic refs) trail in base order */
+		for (i = 0; i < n && out < n; i++) {
+			size_t cand = order[i];
+			size_t k;
+			int seen = 0;
+			for (k = 0; k < out; k++)
+				if (seq[k] == cand) {
+					seen = 1;
+					break;
+				}
+			if (!seen) {
+				seq[out] = cand;
+				depth[out] = 0;
+				out++;
+			}
+		}
+		free(d);
+	}
+
+	/* materialise the new order */
+	tmp = xmalloc(n * sizeof(*tmp));
+	for (i = 0; i < n; i++) {
+		tmp[i] = msgs->items[seq[i]];
+		tmp[i].depth = depth[i];
+	}
+	memcpy(msgs->items, tmp, n * sizeof(*tmp));
+
+	free(tmp);
+	free(order);
+	free(parent);
+	free(seq);
+	free(depth);
+	free(stack);
+}
+
+void strand_message_format(struct repository *repo, const char *strand_id,
+			   const char *from, const char *date,
+			   const char *subject, const char *in_reply_to,
+			   const char *references, const char *about,
+			   const char *body, struct strbuf *out_blob,
+			   struct strbuf *out_msgid, struct strbuf *out_path)
+{
+	struct strbuf hashed = STRBUF_INIT;
+	struct object_id oid;
+	const char *hex;
+
+	/* Hash everything except the Message-ID to derive a unique id/path. */
+	strbuf_addf(&hashed, "From: %s\nDate: %s\n", from, date);
+	if (subject)
+		strbuf_addf(&hashed, "Subject: %s\n", subject);
+	if (in_reply_to)
+		strbuf_addf(&hashed, "In-Reply-To: %s\n", in_reply_to);
+	if (references)
+		strbuf_addf(&hashed, "References: %s\n", references);
+	if (about)
+		strbuf_addf(&hashed, "X-Strand-About: %s\n", about);
+	strbuf_addstr(&hashed,
+		      "Content-Type: text/markdown; charset=utf-8\n\n");
+	strbuf_addstr(&hashed, body);
+
+	hash_object_file(repo->hash_algo, hashed.buf, hashed.len,
+			 OBJ_BLOB, &oid);
+	hex = oid_to_hex(&oid);
+
+	strbuf_reset(out_msgid);
+	strbuf_addf(out_msgid, "<%s@strand-%s>", hex, strand_id);
+	strbuf_reset(out_path);
+	strbuf_addf(out_path, "conversation/%.2s/%s", hex, hex + 2);
+
+	strbuf_reset(out_blob);
+	strbuf_addf(out_blob, "From: %s\nDate: %s\n", from, date);
+	if (subject)
+		strbuf_addf(out_blob, "Subject: %s\n", subject);
+	strbuf_addf(out_blob, "Message-ID: %s\n", out_msgid->buf);
+	if (in_reply_to)
+		strbuf_addf(out_blob, "In-Reply-To: %s\n", in_reply_to);
+	if (references)
+		strbuf_addf(out_blob, "References: %s\n", references);
+	if (about)
+		strbuf_addf(out_blob, "X-Strand-About: %s\n", about);
+	strbuf_addstr(out_blob,
+		      "Content-Type: text/markdown; charset=utf-8\n\n");
+	strbuf_addstr(out_blob, body);
+
+	strbuf_release(&hashed);
+}
+
+/* Append `body` to `out`, quoting every >*From line with one extra '>'. */
+static void mbox_quote_body(struct strbuf *out, const char *body)
+{
+	const char *p = body;
+
+	while (*p) {
+		const char *eol = strchrnul(p, '\n');
+		size_t len = eol - p;
+		const char *q = p;
+
+		while (q < eol && *q == '>')
+			q++;
+		if ((size_t)(eol - q) >= 5 && !strncmp(q, "From ", 5))
+			strbuf_addch(out, '>');
+		strbuf_add(out, p, len);
+		strbuf_addch(out, '\n');
+		p = *eol ? eol + 1 : eol;
+	}
+}
+
+void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out)
+{
+	size_t i;
+
+	for (i = 0; i < msgs->nr; i++) {
+		const struct strand_message *m = &msgs->items[i];
+		const char *email = m->from ? m->from : "strand";
+		char *email_owned = NULL;
+
+		if (m->from) {
+			const char *lt = strchr(m->from, '<');
+			const char *gt = lt ? strchr(lt, '>') : NULL;
+			if (lt && gt && gt > lt + 1) {
+				email_owned = xstrndup(lt + 1, gt - lt - 1);
+				email = email_owned;
+			}
+		}
+
+		strbuf_addf(out, "From %s %s\n", email,
+			    show_date(m->timestamp, 0, DATE_MODE(NORMAL)));
+		strbuf_addf(out, "From: %s\n", m->from ? m->from : "");
+		strbuf_addf(out, "Date: %s\n", m->date ? m->date : "");
+		if (m->subject)
+			strbuf_addf(out, "Subject: %s\n", m->subject);
+		if (m->msgid)
+			strbuf_addf(out, "Message-ID: %s\n", m->msgid);
+		if (m->in_reply_to)
+			strbuf_addf(out, "In-Reply-To: %s\n", m->in_reply_to);
+		if (m->references)
+			strbuf_addf(out, "References: %s\n", m->references);
+		if (m->about)
+			strbuf_addf(out, "X-Strand-About: %s\n", m->about);
+		strbuf_addstr(out,
+			      "Content-Type: text/markdown; charset=utf-8\n");
+		strbuf_addch(out, '\n');
+		mbox_quote_body(out, m->body);
+		strbuf_addch(out, '\n');
+		free(email_owned);
+	}
 }
