@@ -9,21 +9,24 @@ git-strands - EXPERIMENTAL: create, use, and collaborate on strands
 SYNOPSIS
 --------
 [verse]
-(EXPERIMENTAL!) 'git strands new' [--target <branch>] [--id <id>] [--name <name>]
+(EXPERIMENTAL!) 'git strands new' <name> [--target <branch>] [--id <id>]
                 [--branch <branch>] [--intent <path>]... [--message <md>]
                 [--remote <name>] [--dry-run]
-(EXPERIMENTAL!) 'git strands branch' (add|rm|reparent|list) [<branch>] [--strand <id>]
-(EXPERIMENTAL!) 'git strands retarget' --to <branch> [--strand <id>] [--dry-run]
-(EXPERIMENTAL!) 'git strands rm' [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]
-(EXPERIMENTAL!) 'git strands materialize' [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]
-(EXPERIMENTAL!) 'git strands archive' [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]
-(EXPERIMENTAL!) 'git strands intent' (synthesize|show|list|check) [<args>] [--strand <id>]
-(EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
-(EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
-(EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
+(EXPERIMENTAL!) 'git strands branch' (add|rm|reparent) <strand-id> [<branch>]
+(EXPERIMENTAL!) 'git strands branch' list <strand-id> [--tree]
+(EXPERIMENTAL!) 'git strands retarget' <strand-id> --to <branch> [--dry-run]
+(EXPERIMENTAL!) 'git strands rm' <strand-id> [--archive-first] [--remote <name>] [--force] [--dry-run]
+(EXPERIMENTAL!) 'git strands materialize' <strand-id> [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]
+(EXPERIMENTAL!) 'git strands archive' <strand-id> [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]
+(EXPERIMENTAL!) 'git strands intent' (synthesize|list|check) <strand-id> [<args>]
+(EXPERIMENTAL!) 'git strands intent' show <strand-id> <path>
+(EXPERIMENTAL!) 'git strands push' <strand-id> [<branch>...] [--all] [--remote <name>] [--set-upstream] [--dry-run]
+(EXPERIMENTAL!) 'git strands fetch' [<strand-id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
+(EXPERIMENTAL!) 'git strands talk' (say|log|mbox) <strand-id> [<args>]
+(EXPERIMENTAL!) 'git strands talk' thread <strand-id> <message-id>
 (EXPERIMENTAL!) 'git strands list' [--target <branch>] [--mine] [--status <state>] [--archived] [--format <fmt>]
-(EXPERIMENTAL!) 'git strands show' [<id>] [--tree] [--branches] [--conversation] [--intents]
-(EXPERIMENTAL!) 'git strands status' [<id>] [--drift] [--branches] [--unread] [--check]
+(EXPERIMENTAL!) 'git strands show' <strand-id> [--tree] [--branches] [--conversation] [--intents]
+(EXPERIMENTAL!) 'git strands status' <strand-id> [--drift] [--branches] [--unread] [--check]
 
 DESCRIPTION
 -----------
@@ -65,58 +68,60 @@ THIS COMMAND IS EXPERIMENTAL. THE BEHAVIOR MAY CHANGE.
 COMMANDS
 --------
 
-new::
-	Allocate an id, set the merges-to target, mirror a root branch into the
-	forest, and write an empty `meta`. Prints the new id.
+new <name>::
+	Create a strand named `<name>`, deriving its id by slugifying the name
+	(override with `--id`), set the merges-to target, mirror a root branch
+	into the forest, and write an empty `meta`. Prints the new id.
 
-branch add <branch> [--parent <parent>]::
-	Mirror `<branch>` into the forest and record a manifest fragment for it.
+branch add <strand-id> [<branch>] [--parent <parent>]::
+	Mirror `<branch>` (default the current branch) into the strand and record
+	a manifest fragment for it.
 
-branch rm <branch>::
+branch rm <strand-id> [<branch>]::
 	Remove a branch's mirror ref and fragment, leaving the real branch.
 
-branch reparent <branch> --onto <parent>::
+branch reparent <strand-id> [<branch>] --onto <parent>::
 	Repoint a forest branch's parent, refusing changes that form a cycle.
 
-branch list [--tree]::
+branch list <strand-id> [--tree]::
 	List the forest branches, optionally as a parent/child tree.
 
-retarget --to <branch>::
+retarget <strand-id> --to <branch>::
 	Repoint the merges-to target, rewriting only the `for/` marker ref.
 
-rm [<id>]::
+rm <strand-id>::
 	Delete every ref under a strand. Refuses unmerged branches without
 	`--force`. `--archive-first` archives the strand first; `--remote` also
 	deletes it on that remote.
 
-materialize [<id>]::
+materialize <strand-id>::
 	Recompute the tool-mode strand-commit from the forest and write it to
 	`--ref` (default `refs/strands/for/<target>/<id>`). The result is a pure
 	function of the forest, so re-running on an unchanged forest is a no-op.
 	`--sign` signs it, `--tag` also writes a tag, `--push` publishes it, and
 	`--check` writes nothing and exits non-zero when the handle is stale.
 
-archive [<id>]::
+archive <strand-id>::
 	Write the terminal archive record onto the meta-branch (`--branch`,
 	default `refs/meta/strands`) with, by default, a `branches.bundle`.
 	`--status` records `merged` or `abandoned`; `--delete-forest` deletes
 	the live forest afterward (refused for an unmerged, non-abandoned
 	strand); `--push` publishes the meta-branch.
 
-intent synthesize [--method <m>]::
+intent synthesize <strand-id> [--method <m>]::
 	Reconcile the intent edits scattered across the forest into the strand's
 	intents by `snapshot` (newest touching branch), `replay` (three-way
 	merge, surfacing conflicts), or `regenerate` (an external generator).
 	`--write` stores the result into the meta `intents/`, else it prints.
 	`--path`/`--all`/`--onto` scope it.
 
-intent show <path>::
+intent show <strand-id> <path>::
 	Print a stored intent.
 
-intent list::
+intent list <strand-id>::
 	Enumerate the strand's intent paths and their status.
 
-intent check [--path <p>] [--method <m>]::
+intent check <strand-id> [--path <p>] [--method <m>]::
 	Re-synthesise and exit non-zero when the result differs from the stored
 	intent.
 
@@ -124,40 +129,40 @@ list::
 	Enumerate strands. `--target`/`--mine`/`--status`/`--archived` filter and
 	`--format` is `oneline`, `table` (default), or `json`. Read-only.
 
-show [<id>]::
+show <strand-id>::
 	Print a strand's target, topology (`--tree`), per-branch merge state
 	(`--branches`), conversation summary (`--conversation`), and stored
 	intents (`--intents`). Read-only.
 
-status [<id>]::
+status <strand-id>::
 	Report strand health: merged branches, unread messages (`--unread`,
 	against a local-only read marker), and intent drift (`--drift`). With
 	`--check`, exits non-zero when unhealthy, for a CI gate.
 
-push [<branch>...]::
+push <strand-id> [<branch>...]::
 	Publish the caller's `heads/<branch>` mirror(s) to the remote (default
 	`HEAD`; `--all` for every branch in the strand). A non-fast-forward
 	mirror uses `--force-with-lease` semantics and a stale lease fails.
 	`--set-upstream` records tracking; `--dry-run` prints the refspecs.
 
-fetch [<id>]::
-	Reconstruct a strand's refs in one refspec. `--all` fetches every
-	strand; `--target` selects by merges-to target; `--prune` drops refs
-	that vanished upstream; `--checkout` checks a branch out; `--dry-run`
-	prints the refspecs.
+fetch [<strand-id>]::
+	Reconstruct a strand's refs in one refspec. Give a `<strand-id>`, or
+	`--all` to fetch every strand, or `--target` to select by merges-to
+	target. `--prune` drops refs that vanished upstream; `--checkout` checks
+	a branch out; `--dry-run` prints the refspecs.
 
-talk say [--message <md> | --file <path>]::
+talk say <strand-id> [--message <md> | --file <path>]::
 	Append one immutable message to the conversation. `--in-reply-to`
 	threads it; `--about` records the branch, commit, or `path:line` it
 	concerns; `--subject` defaults to the first body line.
 
-talk log [--oneline]::
+talk log <strand-id> [--oneline]::
 	Render the conversation in threaded order.
 
-talk mbox [--output <path>]::
+talk mbox <strand-id> [--output <path>]::
 	Project the conversation to a byte-stable, reverse-decodable mboxrd file.
 
-talk thread <msg-id>::
+talk thread <strand-id> <msg-id>::
 	Render one message and its replies.
 
 DRY RUN
@@ -217,14 +222,14 @@ EXAMPLES
 Create a strand for a feature that merges to `main`, seeded with a message::
 +
 ----
-$ git strands new --id widget --target main --branch feature \
+$ git strands new widget --target main --branch feature \
 	--intent docs/widget.md --message "kick off the widget"
 ----
 
 Add a child branch and reconcile the shared intent::
 +
 ----
-$ git strands branch add feature-tests --parent feature --strand widget
+$ git strands branch add widget feature-tests --parent feature
 $ git strands intent synthesize widget --method replay --write
 ----
 

@@ -20,14 +20,14 @@ test_expect_success 'setup: a strand with two branches, a message, an intent' '
 	printf "B1\n" >docs/intent.md &&
 	git commit -q -am b &&
 	git checkout -q main &&
-	git strands new --id s --target main --branch A \
+	git strands new s --id s --target main --branch A \
 		--intent docs/intent.md --message "kickoff" &&
-	git strands branch add B --strand s
+	git strands branch add s B
 '
 
 # Invariant 1: single hand-edited surface.
 test_expect_success 'inv1: only refs/strands/<id>/* is mutated' '
-	git strands talk say --strand s -m note >/dev/null &&
+	git strands talk say s -m note >/dev/null &&
 	git for-each-ref "refs/strands/" >refs &&
 	# no tool-mode handle refs/strands/for/<target>/<id>
 	! grep " refs/strands/for/" refs &&
@@ -46,11 +46,11 @@ test_expect_success 'inv2: target recorded only in the for/ marker' '
 
 test_expect_success 'inv2: retarget is the only mover of the target' '
 	git branch release main &&
-	git strands retarget --to release --strand s &&
+	git strands retarget s --to release &&
 	git for-each-ref "refs/strands/s/for/*" >fors &&
 	test_line_count = 1 fors &&
 	grep "refs/strands/s/for/release" fors &&
-	git strands retarget --to main --strand s
+	git strands retarget s --to main
 '
 
 # Invariant 3: per-writer refs.
@@ -67,7 +67,7 @@ test_expect_success 'inv3: a branch mutation never rewrites a sibling' '
 
 test_expect_success 'inv3: talk never rewrites a branch ref' '
 	a1=$(git rev-parse refs/strands/s/heads/A) &&
-	git strands talk say --strand s -m "another" >/dev/null &&
+	git strands talk say s -m "another" >/dev/null &&
 	test "$a1" = "$(git rev-parse refs/strands/s/heads/A)"
 '
 
@@ -75,20 +75,20 @@ test_expect_success 'inv3: talk never rewrites a branch ref' '
 test_expect_success 'inv4: adding a message preserves the earlier blobs' '
 	before=$(git ls-tree -r "refs/strands/s/meta^{tree}" |
 		grep -c "	conversation/") &&
-	git strands talk say --strand s -m "yet more" >/dev/null &&
+	git strands talk say s -m "yet more" >/dev/null &&
 	after=$(git ls-tree -r "refs/strands/s/meta^{tree}" |
 		grep -c "	conversation/") &&
 	test "$after" -eq "$((before + 1))" &&
-	git strands talk mbox --strand s >mbox &&
+	git strands talk mbox s >mbox &&
 	grep "kickoff" mbox &&
 	grep "yet more" mbox
 '
 
 test_expect_success 'inv4: an identical message is idempotent' '
-	git strands talk say --strand s -m "dup-me" >/dev/null &&
+	git strands talk say s -m "dup-me" >/dev/null &&
 	n1=$(git ls-tree -r "refs/strands/s/meta^{tree}" |
 		grep -c "	conversation/") &&
-	git strands talk say --strand s -m "dup-me" >/dev/null &&
+	git strands talk say s -m "dup-me" >/dev/null &&
 	n2=$(git ls-tree -r "refs/strands/s/meta^{tree}" |
 		grep -c "	conversation/") &&
 	test "$n1" -eq "$n2"
@@ -114,14 +114,14 @@ test_expect_success 'inv5: archive bundle reconstructs after forest deletion' '
 test_expect_success 'setup: a fresh strand for dry-run auditing' '
 	git branch C main &&
 	git branch elsewhere main &&
-	git strands new --id dr --target main --branch A \
+	git strands new dr --id dr --target main --branch A \
 		--intent docs/intent.md --message hi &&
-	git strands branch add B --strand dr
+	git strands branch add dr B
 '
 
 test_expect_success 'inv6: dry-run makes no change: branch add' '
 	git for-each-ref >before &&
-	git strands branch add C --strand dr --dry-run >plan &&
+	git strands branch add dr C --dry-run >plan &&
 	grep -E "^(create|update|delete) " plan &&
 	git for-each-ref >after &&
 	test_cmp before after
@@ -129,7 +129,7 @@ test_expect_success 'inv6: dry-run makes no change: branch add' '
 
 test_expect_success 'inv6: dry-run makes no change: branch reparent' '
 	git for-each-ref >before &&
-	git strands branch reparent B --onto A --strand dr --dry-run >plan &&
+	git strands branch reparent dr B --onto A --dry-run >plan &&
 	grep -E "^(create|update|delete) " plan &&
 	git for-each-ref >after &&
 	test_cmp before after
@@ -137,7 +137,7 @@ test_expect_success 'inv6: dry-run makes no change: branch reparent' '
 
 test_expect_success 'inv6: dry-run makes no change: retarget' '
 	git for-each-ref >before &&
-	git strands retarget --to elsewhere --strand dr --dry-run >plan &&
+	git strands retarget dr --to elsewhere --dry-run >plan &&
 	grep -E "^(create|update|delete) " plan &&
 	git for-each-ref >after &&
 	test_cmp before after
@@ -145,7 +145,7 @@ test_expect_success 'inv6: dry-run makes no change: retarget' '
 
 test_expect_success 'inv6: dry-run makes no change: talk say' '
 	git for-each-ref >before &&
-	git strands talk say --strand dr -m dry --dry-run >plan &&
+	git strands talk say dr -m dry --dry-run >plan &&
 	grep -E "^(create|update|delete) " plan &&
 	git for-each-ref >after &&
 	test_cmp before after

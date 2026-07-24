@@ -125,45 +125,6 @@ void strand_list_ids(struct repository *repo, struct string_list *ids)
 	refs_for_each_ref_ext(get_main_ref_store(repo), collect_id, ids, &opts);
 }
 
-static char *current_branch_name(struct repository *repo)
-{
-	struct object_id oid;
-	int flags = 0;
-	const char *head;
-
-	head = refs_resolve_ref_unsafe(get_main_ref_store(repo), "HEAD",
-				       RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE,
-				       &oid, &flags);
-	if (!head || !skip_prefix(head, "refs/heads/", &head))
-		return NULL;
-	return xstrdup(head);
-}
-
-int strand_infer_from_head(struct repository *repo,
-			   struct string_list *candidates)
-{
-	struct string_list ids = STRING_LIST_INIT_DUP;
-	struct strbuf ref = STRBUF_INIT;
-	char *branch = current_branch_name(repo);
-	size_t i;
-
-	if (!branch)
-		return 0;
-
-	strand_list_ids(repo, &ids);
-	for (i = 0; i < ids.nr; i++) {
-		const char *id = ids.items[i].string;
-		strand_ref_head(&ref, id, branch);
-		if (refs_ref_exists(get_main_ref_store(repo), ref.buf))
-			string_list_insert(candidates, id);
-	}
-
-	strbuf_release(&ref);
-	string_list_clear(&ids, 0);
-	free(branch);
-	return candidates->nr;
-}
-
 static void add_branch(struct strand *s, const char *name,
 		       const struct object_id *oid)
 {

@@ -18,7 +18,7 @@ test_expect_success 'setup: a strand published to a bare remote' '
 		git checkout -b feature &&
 		test_commit work &&
 		git checkout main &&
-		git strands new --id s --target main --branch feature --remote origin
+		git strands new s --id s --target main --branch feature --remote origin
 	)
 '
 
@@ -35,7 +35,7 @@ test_expect_success 'push publishes the caller mirror and leaves meta untouched'
 		cd server &&
 		git checkout feature &&
 		test_commit more &&
-		git strands push feature --strand s
+		git strands push s feature
 	) &&
 	git -C server rev-parse feature >local.tip &&
 	git -C remote.git rev-parse refs/strands/s/heads/feature >remote.tip &&
@@ -46,7 +46,7 @@ test_expect_success 'push publishes the caller mirror and leaves meta untouched'
 
 test_expect_success 'push --dry-run writes nothing' '
 	git -C remote.git rev-parse refs/strands/s/heads/feature >before &&
-	(cd server && git checkout main && git strands push feature --strand s --dry-run >plan) &&
+	(cd server && git checkout main && git strands push s feature --dry-run >plan) &&
 	test_grep "refs/strands/s/heads/feature" server/plan &&
 	git -C remote.git rev-parse refs/strands/s/heads/feature >after &&
 	test_cmp before after
@@ -59,7 +59,7 @@ test_expect_success 'a stale lease is refused' '
 	(
 		cd server &&
 		git checkout feature &&
-		test_must_fail git strands push feature --strand s 2>err &&
+		test_must_fail git strands push s feature 2>err &&
 		test_grep "lease\|stale\|moved" err
 	)
 '
@@ -67,7 +67,7 @@ test_expect_success 'a stale lease is refused' '
 test_expect_success 'transport failure is reported' '
 	(
 		cd server &&
-		test_must_fail git strands push feature --strand s --remote no-such-remote 2>err &&
+		test_must_fail git strands push s feature --remote no-such-remote 2>err &&
 		test -s err
 	)
 '
@@ -78,7 +78,7 @@ test_expect_success '--set-upstream records tracking' '
 	(
 		cd server &&
 		git checkout feature &&
-		git strands push feature --strand s --set-upstream &&
+		git strands push s feature --set-upstream &&
 		git config --get branch.feature.remote >up.remote &&
 		grep origin up.remote
 	)

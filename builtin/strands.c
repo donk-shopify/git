@@ -30,21 +30,24 @@
 #include "xdiff-interface.h"
 
 static const char * const strands_usage[] = {
-	N_("(EXPERIMENTAL!) git strands new [--target <branch>] [--id <id>] [--name <name>]\n"
+	N_("(EXPERIMENTAL!) git strands new <name> [--target <branch>] [--id <id>]\n"
 	   "                [--branch <branch>] [--intent <path>]... [--message <md>]\n"
 	   "                [--remote <name>] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent|list) [<branch>] [--strand <id>]"),
-	N_("(EXPERIMENTAL!) git strands retarget --to <branch> [--strand <id>] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands rm [<id>] [--archive-first] [--remote <name>] [--force] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands materialize [<id>] [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands archive [<id>] [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands intent (synthesize|show|list|check) [<args>] [--strand <id>]"),
-	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
-	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
+	N_("(EXPERIMENTAL!) git strands branch (add|rm|reparent) <strand-id> [<branch>]"),
+	N_("(EXPERIMENTAL!) git strands branch list <strand-id> [--tree]"),
+	N_("(EXPERIMENTAL!) git strands retarget <strand-id> --to <branch> [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands rm <strand-id> [--archive-first] [--remote <name>] [--force] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands materialize <strand-id> [--ref <refname>] [--sign[=<keyid>]] [--tag <name>] [--push] [--check] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands archive <strand-id> [--branch <branch>] [--no-bundle] [--status <state>] [--delete-forest] [--push] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands intent (synthesize|list|check) <strand-id> [<args>]"),
+	N_("(EXPERIMENTAL!) git strands intent show <strand-id> <path>"),
+	N_("(EXPERIMENTAL!) git strands push <strand-id> [<branch>...] [--all] [--remote <name>] [--set-upstream] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands fetch [<strand-id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
+	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox) <strand-id> [<args>]"),
+	N_("(EXPERIMENTAL!) git strands talk thread <strand-id> <message-id>"),
 	N_("(EXPERIMENTAL!) git strands list [--target <branch>] [--mine] [--status <state>] [--archived] [--format <fmt>]"),
-	N_("(EXPERIMENTAL!) git strands show [<id>] [--tree] [--branches] [--conversation] [--intents]"),
-	N_("(EXPERIMENTAL!) git strands status [<id>] [--drift] [--branches] [--unread] [--check]"),
+	N_("(EXPERIMENTAL!) git strands show <strand-id> [--tree] [--branches] [--conversation] [--intents]"),
+	N_("(EXPERIMENTAL!) git strands status <strand-id> [--drift] [--branches] [--unread] [--check]"),
 	NULL
 };
 
@@ -142,40 +145,30 @@ static char *id_from_strand_ref(const char *refname)
 }
 
 /*
- * Resolve the strand a command acts on: an explicit positional <id>, else
- * --strand <id>, else inference from HEAD.  Dies with a clear message when
- * the strand cannot be resolved.
+ * Validate the required positional <strand_id>.  A strand is never inferred
+ * from the current branch: because a branch may belong to more than one
+ * strand, the strand must always be named explicitly.  Dies with a clear
+ * message when the id is missing or unknown.
  */
-static char *resolve_strand(struct repository *repo, const char *positional,
-			    const char *opt_strand)
+static char *require_strand(struct repository *repo, const char *id)
 {
-	const char *explicit_id = positional ? positional : opt_strand;
-	struct string_list candidates = STRING_LIST_INIT_DUP;
-	char *id;
-	int n;
+	if (!id || !*id)
+		die(_("a strand id is required"));
+	if (!strand_exists(repo, id))
+		die(_("no such strand: '%s'"), id);
+	return xstrdup(id);
+}
 
-	if (explicit_id) {
-		if (!strand_exists(repo, explicit_id))
-			die(_("no such strand: '%s'"), explicit_id);
-		return xstrdup(explicit_id);
-	}
-
-	n = strand_infer_from_head(repo, &candidates);
-	if (n == 0) {
-		string_list_clear(&candidates, 0);
-		die(_("not in a strand; use <id> or --strand"));
-	}
-	if (n > 1) {
-		struct strbuf list = STRBUF_INIT;
-		size_t i;
-		for (i = 0; i < candidates.nr; i++)
-			strbuf_addf(&list, "%s%s", i ? ", " : "",
-				    candidates.items[i].string);
-		die(_("ambiguous strand; candidates: %s"), list.buf);
-	}
-	id = xstrdup(candidates.items[0].string);
-	string_list_clear(&candidates, 0);
-	return id;
+/* A required positional branch, or the current branch when omitted. */
+static char *branch_or_head(struct repository *repo, const char *positional)
+{
+	char *branch;
+	if (positional)
+		return xstrdup(positional);
+	branch = head_branch(repo);
+	if (!branch)
+		die(_("no branch given and HEAD is detached"));
+	return branch;
 }
 
 static char *slugify(const char *name)
@@ -234,9 +227,8 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	struct option options[] = {
 		OPT_STRING('t', "target", &opt_target, N_("branch"),
 			   N_("merges-to target branch")),
-		OPT_STRING(0, "id", &opt_id, N_("id"), N_("explicit strand id")),
-		OPT_STRING('n', "name", &opt_name, N_("name"),
-			   N_("human-readable name")),
+		OPT_STRING(0, "id", &opt_id, N_("id"),
+			   N_("explicit strand id (default: slugified <name>)")),
 		OPT_STRING('b', "branch", &opt_branch, N_("branch"),
 			   N_("root branch to seed the forest")),
 		OPT_STRING_LIST(0, "intent", &intents, N_("path"),
@@ -251,18 +243,17 @@ static int subcmd_new(int argc, const char **argv, const char *prefix,
 	};
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands new takes no positional arguments"));
+	if (argc != 1)
+		die(_("git strands new requires <name>"));
+	opt_name = argv[0];
 
 	/* id: explicit and validated, or generated from the name. */
 	if (opt_id) {
 		if (strand_id_valid(opt_id))
 			die(_("invalid strand id: '%s'"), opt_id);
 		id = xstrdup(opt_id);
-	} else if (opt_name) {
-		id = generate_id(repo, opt_name);
 	} else {
-		die(_("provide --id or --name"));
+		id = generate_id(repo, opt_name);
 	}
 	if (strand_exists(repo, id))
 		die(_("strand '%s' already exists"), id);
@@ -363,13 +354,11 @@ static void load_meta_or_die(struct repository *repo, const struct strand *s,
 static int branch_add(int argc, const char **argv, const char *prefix,
 		      struct repository *repo)
 {
-	const char *opt_parent = NULL, *opt_strand = NULL;
+	const char *opt_parent = NULL;
 	int dry_run = 0;
 	struct option options[] = {
 		OPT_STRING('p', "parent", &opt_parent, N_("branch"),
 			   N_("parent branch within the strand")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -380,15 +369,16 @@ static int branch_add(int argc, const char **argv, const char *prefix,
 	struct strbuf frag = STRBUF_INIT;
 	struct strbuf ref = STRBUF_INIT;
 	struct object_id tip, new_meta;
-	const char *branch;
-	char *id;
+	char *branch, *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc != 1)
-		die(_("git strands branch add takes one branch"));
-	branch = argv[0];
+	if (argc < 1)
+		die(_("git strands branch add requires <strand-id>"));
+	if (argc > 2)
+		die(_("git strands branch add takes <strand-id> [<branch>]"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
+	branch = branch_or_head(repo, argc >= 2 ? argv[1] : NULL);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -419,6 +409,7 @@ static int branch_add(int argc, const char **argv, const char *prefix,
 	strbuf_release(&ref);
 	strand_meta_release(&meta);
 	strand_release(&s);
+	free(branch);
 	free(id);
 	return 0;
 }
@@ -426,11 +417,8 @@ static int branch_add(int argc, const char **argv, const char *prefix,
 static int branch_rm(int argc, const char **argv, const char *prefix,
 		     struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	int dry_run = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -441,16 +429,17 @@ static int branch_rm(int argc, const char **argv, const char *prefix,
 	struct strbuf ref = STRBUF_INIT;
 	struct strand_branch *b;
 	struct object_id new_meta;
-	const char *branch;
-	char *id;
+	char *branch, *id;
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc != 1)
-		die(_("git strands branch rm takes one branch"));
-	branch = argv[0];
+	if (argc < 1)
+		die(_("git strands branch rm requires <strand-id>"));
+	if (argc > 2)
+		die(_("git strands branch rm takes <strand-id> [<branch>]"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
+	branch = branch_or_head(repo, argc >= 2 ? argv[1] : NULL);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -485,6 +474,7 @@ static int branch_rm(int argc, const char **argv, const char *prefix,
 	strbuf_release(&ref);
 	strand_meta_release(&meta);
 	strand_release(&s);
+	free(branch);
 	free(id);
 	return 0;
 }
@@ -492,13 +482,11 @@ static int branch_rm(int argc, const char **argv, const char *prefix,
 static int branch_reparent(int argc, const char **argv, const char *prefix,
 			   struct repository *repo)
 {
-	const char *opt_onto = NULL, *opt_strand = NULL;
+	const char *opt_onto = NULL;
 	int dry_run = 0;
 	struct option options[] = {
 		OPT_STRING(0, "onto", &opt_onto, N_("branch"),
 			   N_("new parent branch")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -509,18 +497,19 @@ static int branch_reparent(int argc, const char **argv, const char *prefix,
 	struct strbuf frag = STRBUF_INIT;
 	struct strbuf ref = STRBUF_INIT;
 	struct object_id new_meta;
-	const char *branch;
-	char *walk, *id;
+	char *branch, *walk, *id;
 	size_t guard;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc != 1)
-		die(_("git strands branch reparent takes one branch"));
+	if (argc < 1)
+		die(_("git strands branch reparent requires <strand-id>"));
+	if (argc > 2)
+		die(_("git strands branch reparent takes <strand-id> [<branch>]"));
 	if (!opt_onto)
 		die(_("reparent requires --onto <branch>"));
-	branch = argv[0];
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
+	branch = branch_or_head(repo, argc >= 2 ? argv[1] : NULL);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -566,6 +555,7 @@ static int branch_reparent(int argc, const char **argv, const char *prefix,
 	strbuf_release(&ref);
 	strand_meta_release(&meta);
 	strand_release(&s);
+	free(branch);
 	free(id);
 	return 0;
 }
@@ -593,11 +583,8 @@ static void print_tree(const struct strand_meta *meta, struct string_list *all,
 static int branch_list(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	int tree = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "tree", &tree, N_("show parent/child topology")),
 		OPT_END()
 	};
@@ -608,10 +595,10 @@ static int branch_list(int argc, const char **argv, const char *prefix,
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands branch list takes no arguments"));
+	if (argc != 1)
+		die(_("git strands branch list requires <strand-id>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -660,13 +647,11 @@ static int subcmd_branch(int argc, const char **argv, const char *prefix,
 static int subcmd_retarget(int argc, const char **argv, const char *prefix,
 			   struct repository *repo)
 {
-	const char *opt_to = NULL, *opt_strand = NULL;
+	const char *opt_to = NULL;
 	int dry_run = 0;
 	struct option options[] = {
 		OPT_STRING(0, "to", &opt_to, N_("branch"),
 			   N_("new merges-to target")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -678,12 +663,12 @@ static int subcmd_retarget(int argc, const char **argv, const char *prefix,
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands retarget takes no positional arguments"));
+	if (argc != 1)
+		die(_("git strands retarget requires <strand-id>"));
 	if (!opt_to)
 		die(_("retarget requires --to <branch>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	if (!s.target)
 		die(_("strand '%s' has no target"), id);
@@ -725,11 +710,9 @@ static int collect_delete_cb(const struct reference *ref, void *cb_data)
 static int subcmd_rm(int argc, const char **argv, const char *prefix,
 		     struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_remote = NULL;
+	const char *opt_remote = NULL;
 	int force = 0, dry_run = 0, archive_first = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL('f', "force", &force,
 			 N_("delete even if branches are unmerged")),
 		OPT_BOOL(0, "archive-first", &archive_first,
@@ -745,13 +728,13 @@ static int subcmd_rm(int argc, const char **argv, const char *prefix,
 	struct collect_delete cd = { .plan = &plan };
 	struct refs_for_each_ref_options iter = { 0 };
 	struct strbuf prefix_buf = STRBUF_INIT;
-	const char *positional;
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	positional = argc ? argv[0] : NULL;
+	if (argc != 1)
+		die(_("git strands rm requires <strand-id>"));
 
-	id = resolve_strand(repo, positional, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 
 	if (!force && s.target) {
@@ -822,7 +805,7 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 		    struct repository *repo)
 {
 	const char *opt_message = NULL, *opt_file = NULL, *opt_in_reply_to = NULL;
-	const char *opt_about = NULL, *opt_subject = NULL, *opt_strand = NULL;
+	const char *opt_about = NULL, *opt_subject = NULL;
 	int dry_run = 0;
 	struct option options[] = {
 		OPT_STRING('m', "message", &opt_message, N_("md"),
@@ -835,8 +818,6 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 			   N_("branch, commit, or path:line the message is about")),
 		OPT_STRING(0, "subject", &opt_subject, N_("subject"),
 			   N_("message subject (defaults to the first body line)")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the refs that would change; write nothing")),
 		OPT_END()
@@ -852,8 +833,8 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 	struct object_id new_meta;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands talk say takes no positional arguments"));
+	if (argc != 1)
+		die(_("git strands talk say requires <strand-id>"));
 	if (opt_message && opt_file)
 		die(_("use only one of --message or --file"));
 	if (!opt_message && !opt_file)
@@ -867,7 +848,7 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 		body = opt_message;
 	}
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -939,12 +920,10 @@ static void collect_sorted_messages(struct repository *repo, const char *id,
 static int talk_mbox(int argc, const char **argv, const char *prefix,
 		     struct repository *repo)
 {
-	const char *opt_output = NULL, *opt_strand = NULL;
+	const char *opt_output = NULL;
 	struct option options[] = {
 		OPT_STRING('o', "output", &opt_output, N_("path"),
 			   N_("write the mbox to a file instead of stdout")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -954,10 +933,10 @@ static int talk_mbox(int argc, const char **argv, const char *prefix,
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands talk mbox takes no positional arguments"));
+	if (argc != 1)
+		die(_("git strands talk mbox requires <strand-id>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	collect_sorted_messages(repo, id, &s, &meta, &msgs);
 	strand_mbox_write(&msgs, &out);
 
@@ -977,12 +956,9 @@ static int talk_mbox(int argc, const char **argv, const char *prefix,
 static int talk_log(int argc, const char **argv, const char *prefix,
 		    struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	int oneline = 0;
 	struct option options[] = {
 		OPT_BOOL(0, "oneline", &oneline, N_("one line per message")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -992,10 +968,10 @@ static int talk_log(int argc, const char **argv, const char *prefix,
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc)
-		die(_("git strands talk log takes no positional arguments"));
+	if (argc != 1)
+		die(_("git strands talk log requires <strand-id>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	collect_sorted_messages(repo, id, &s, &meta, &msgs);
 
 	for (i = 0; i < msgs.nr; i++) {
@@ -1021,10 +997,7 @@ static int talk_log(int argc, const char **argv, const char *prefix,
 static int talk_thread(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -1036,11 +1009,11 @@ static int talk_thread(int argc, const char **argv, const char *prefix,
 	int found = 0, root_depth = 0;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc != 1)
-		die(_("git strands talk thread takes one message id"));
-	want = argv[0];
+	if (argc != 2)
+		die(_("git strands talk thread takes <strand-id> <message-id>"));
+	want = argv[1];
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	collect_sorted_messages(repo, id, &s, &meta, &msgs);
 
 	for (i = 0; i < msgs.nr; i++)
@@ -1088,11 +1061,9 @@ static int subcmd_talk(int argc, const char **argv, const char *prefix,
 static int subcmd_push(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_remote = NULL;
+	const char *opt_remote = NULL;
 	int all = 0, set_upstream = 0, dry_run = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_STRING(0, "remote", &opt_remote, N_("name"),
 			   N_("remote to publish to")),
 		OPT_BOOL(0, "all", &all, N_("push every branch in the strand")),
@@ -1115,13 +1086,15 @@ static int subcmd_push(int argc, const char **argv, const char *prefix,
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc < 1)
+		die(_("git strands push requires <strand-id>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 
-	if (argc) {
+	if (argc > 1) {
 		int j;
-		for (j = 0; j < argc; j++)
+		for (j = 1; j < argc; j++)
 			string_list_append(&branches, argv[j]);
 	} else if (all) {
 		for (i = 0; i < s.branches_nr; i++)
@@ -1403,12 +1376,10 @@ static void assert_forest_consistent(const struct strand *s,
 static int subcmd_materialize(int argc, const char **argv, const char *prefix,
 			      struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_ref = NULL, *opt_tag = NULL;
+	const char *opt_ref = NULL, *opt_tag = NULL;
 	const char *opt_sign = NULL, *opt_remote = NULL;
 	int check = 0, do_push = 0, dry_run = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_STRING(0, "ref", &opt_ref, N_("refname"),
 			   N_("write the handle to this ref")),
 		OPT_BOOL(0, "dry-run", &dry_run,
@@ -1432,13 +1403,13 @@ static int subcmd_materialize(int argc, const char **argv, const char *prefix,
 	struct strbuf ref = STRBUF_INIT;
 	struct object_id commit, cur;
 	int have_cur, stale = 0;
-	const char *positional;
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	positional = argc ? argv[0] : NULL;
+	if (argc != 1)
+		die(_("git strands materialize requires <strand-id>"));
 
-	id = resolve_strand(repo, positional, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 	assert_forest_consistent(&s, &meta);
@@ -1521,12 +1492,10 @@ static int subcmd_materialize(int argc, const char **argv, const char *prefix,
 static int subcmd_archive(int argc, const char **argv, const char *prefix,
 			  struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_branch = NULL, *opt_status = NULL;
+	const char *opt_branch = NULL, *opt_status = NULL;
 	const char *opt_remote = NULL;
 	int no_bundle = 0, delete_forest = 0, do_push = 0, dry_run = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("print the ref updates without making them")),
 		OPT_STRING(0, "branch", &opt_branch, N_("branch"),
@@ -1548,13 +1517,13 @@ static int subcmd_archive(int argc, const char **argv, const char *prefix,
 	const char *meta_branch, *status;
 	struct object_id commit, parent;
 	int have_parent;
-	const char *positional;
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	positional = argc ? argv[0] : NULL;
+	if (argc != 1)
+		die(_("git strands archive requires <strand-id>"));
 
-	id = resolve_strand(repo, positional, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -1936,7 +1905,7 @@ static enum synth_method resolve_method(struct repository *repo,
 static int intent_synthesize(int argc, const char **argv, const char *prefix,
 			     struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_method = NULL, *opt_path = NULL;
+	const char *opt_method = NULL, *opt_path = NULL;
 	const char *opt_onto = NULL;
 	int all = 0, write = 0, dry_run = 0;
 	struct option options[] = {
@@ -1950,8 +1919,6 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 		OPT_BOOL(0, "write", &write, N_("store into the meta intents/")),
 		OPT_BOOL(0, "dry-run", &dry_run,
 			 N_("with --write, print the ref update only")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -1963,8 +1930,10 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands intent synthesize requires <strand-id>"));
 
-	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 	fill_branch_parents(&s, &meta);
@@ -2027,10 +1996,7 @@ static int intent_synthesize(int argc, const char **argv, const char *prefix,
 static int intent_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -2040,17 +2006,17 @@ static int intent_show(int argc, const char **argv, const char *prefix,
 	char *id;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	if (argc != 1)
-		die(_("git strands intent show takes one path"));
+	if (argc != 2)
+		die(_("git strands intent show takes <strand-id> <path>"));
 
-	id = resolve_strand(repo, NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
-	strbuf_addf(&metapath, "intents/%s", argv[0]);
+	strbuf_addf(&metapath, "intents/%s", argv[1]);
 	content = strand_meta_get_path(&meta, metapath.buf);
 	if (!content)
-		die(_("no stored intent at '%s'"), argv[0]);
+		die(_("no stored intent at '%s'"), argv[1]);
 	fputs(content, stdout);
 
 	strbuf_release(&metapath);
@@ -2063,10 +2029,7 @@ static int intent_show(int argc, const char **argv, const char *prefix,
 static int intent_list(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -2075,8 +2038,10 @@ static int intent_list(int argc, const char **argv, const char *prefix,
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands intent list requires <strand-id>"));
 
-	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
@@ -2098,14 +2063,12 @@ static int intent_list(int argc, const char **argv, const char *prefix,
 static int intent_check(int argc, const char **argv, const char *prefix,
 			struct repository *repo)
 {
-	const char *opt_strand = NULL, *opt_method = NULL, *opt_path = NULL;
+	const char *opt_method = NULL, *opt_path = NULL;
 	struct option options[] = {
 		OPT_STRING(0, "method", &opt_method, N_("m"),
 			   N_("snapshot, replay, or regenerate")),
 		OPT_STRING(0, "path", &opt_path, N_("p"),
 			   N_("limit to one intent path")),
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_END()
 	};
 	struct strand s = STRAND_INIT;
@@ -2117,8 +2080,10 @@ static int intent_check(int argc, const char **argv, const char *prefix,
 	int ret = 0;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands intent check requires <strand-id>"));
 
-	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 	fill_branch_parents(&s, &meta);
@@ -2428,11 +2393,8 @@ static int subcmd_list(int argc, const char **argv, const char *prefix,
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	int tree = 0, branches = 0, conversation = 0, intents = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "tree", &tree, N_("show the branch topology")),
 		OPT_BOOL(0, "branches", &branches,
 			 N_("show per-branch merge state")),
@@ -2441,7 +2403,6 @@ static int subcmd_show(int argc, const char **argv, const char *prefix,
 		OPT_BOOL(0, "intents", &intents, N_("list stored intents")),
 		OPT_END()
 	};
-	const char *positional;
 	struct strand s = STRAND_INIT;
 	struct strand_meta meta = STRAND_META_INIT;
 	struct object_id target_tip;
@@ -2450,9 +2411,10 @@ static int subcmd_show(int argc, const char **argv, const char *prefix,
 	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
-	positional = argc ? argv[0] : NULL;
+	if (argc != 1)
+		die(_("git strands show requires <strand-id>"));
 
-	id = resolve_strand(repo, positional, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 	fill_branch_parents(&s, &meta);
@@ -2546,11 +2508,8 @@ static size_t unread_count(struct repository *repo, const struct strand *s,
 static int subcmd_status(int argc, const char **argv, const char *prefix,
 			 struct repository *repo)
 {
-	const char *opt_strand = NULL;
 	int drift = 0, branches = 0, unread = 0, check = 0;
 	struct option options[] = {
-		OPT_STRING(0, "strand", &opt_strand, N_("id"),
-			   N_("strand to act on")),
 		OPT_BOOL(0, "drift", &drift, N_("report intent drift")),
 		OPT_BOOL(0, "branches", &branches,
 			 N_("report per-branch merge state")),
@@ -2569,8 +2528,10 @@ static int subcmd_status(int argc, const char **argv, const char *prefix,
 
 	(void)branches;
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	if (argc != 1)
+		die(_("git strands status requires <strand-id>"));
 
-	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 	fill_branch_parents(&s, &meta);

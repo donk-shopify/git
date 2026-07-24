@@ -26,17 +26,17 @@ test_expect_success 'git strands -h works outside a repository' '
 '
 
 test_expect_success 'new rejects a malformed id' '
-	test_must_fail git strands new --id "bad..id" --target main 2>err &&
+	test_must_fail git strands new "bad..id" --id "bad..id" --target main 2>err &&
 	test_grep "invalid strand id" err
 '
 
 test_expect_success 'new rejects an id containing a slash' '
-	test_must_fail git strands new --id "a/b" --target main 2>err &&
+	test_must_fail git strands new "a/b" --id "a/b" --target main 2>err &&
 	test_grep "invalid strand id" err
 '
 
 test_expect_success 'new accepts a branch-name-legal id' '
-	git strands new --id valid.id --target main --branch feature >out &&
+	git strands new valid.id --id valid.id --target main --branch feature >out &&
 	test_grep "valid.id" out
 '
 
@@ -65,17 +65,17 @@ test_expect_success 'the heads/ mirror points at the branch tip' '
 '
 
 test_expect_success 'new rejects a duplicate id' '
-	test_must_fail git strands new --id valid.id --target main 2>err &&
+	test_must_fail git strands new valid.id --id valid.id --target main 2>err &&
 	test_grep "already exists" err
 '
 
 test_expect_success 'new rejects a non-existent target' '
-	test_must_fail git strands new --id other --target no-such-branch 2>err &&
+	test_must_fail git strands new other --id other --target no-such-branch 2>err &&
 	test_grep "not a branch\|does not" err
 '
 
 test_expect_success 'new --dry-run prints ref updates and writes nothing' '
-	git strands new --id dryrun --target main --branch feature --dry-run >plan &&
+	git strands new dryrun --id dryrun --target main --branch feature --dry-run >plan &&
 	test_grep "create refs/strands/dryrun/for/main" plan &&
 	test_grep "create refs/strands/dryrun/heads/feature" plan &&
 	test_grep "create refs/strands/dryrun/meta" plan &&
@@ -87,31 +87,20 @@ test_expect_success 'explicit id resolution: show finds the named strand' '
 	test_grep "valid.id" show.out
 '
 
-test_expect_success '--strand option resolves the strand' '
-	git strands show --strand valid.id >show2.out &&
-	test_grep "valid.id" show2.out
-'
-
-test_expect_success 'inference from HEAD resolves the unique strand' '
-	git checkout feature &&
-	git strands show >inferred.out &&
-	test_grep "valid.id" inferred.out &&
-	git checkout main
-'
-
-test_expect_success 'inference fails cleanly when HEAD is in no strand' '
-	git checkout -b lonely &&
+test_expect_success 'a missing strand id is a usage error' '
 	test_must_fail git strands show 2>err &&
-	test_grep "not in a strand" err &&
-	git checkout main
+	test_grep "requires <strand-id>" err
 '
 
-test_expect_success 'inference reports ambiguity when several strands share the branch' '
-	git strands new --id share1 --target main --branch feature >/dev/null &&
-	git strands new --id share2 --target main --branch feature >/dev/null &&
+test_expect_success 'an unknown strand id fails cleanly' '
+	test_must_fail git strands show no-such-strand 2>err &&
+	test_grep "no such strand" err
+'
+
+test_expect_success 'the strand is never inferred from the current branch' '
 	git checkout feature &&
 	test_must_fail git strands show 2>err &&
-	test_grep "ambiguous\|share1" err &&
+	test_grep "requires <strand-id>" err &&
 	git checkout main
 '
 

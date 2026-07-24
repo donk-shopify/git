@@ -71,15 +71,6 @@ int strand_exists(struct repository *repo, const char *id);
 void strand_list_ids(struct repository *repo, struct string_list *ids);
 
 /*
- * Infer the current strand from HEAD: the strand(s) whose heads/<branch>
- * mirror matches the checked-out branch by name.  Matching ids are appended
- * to `candidates` (sorted, unique).  Returns the number of matches; 0 means
- * HEAD is in no strand, >1 means the choice is ambiguous.
- */
-int strand_infer_from_head(struct repository *repo,
-			   struct string_list *candidates);
-
-/*
  * Load a strand from its ref forest.  Returns 0 on success, -1 if the strand
  * does not exist.  On success `out` owns all its memory (release with
  * strand_release).

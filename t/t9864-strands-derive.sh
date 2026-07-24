@@ -15,9 +15,9 @@ test_expect_success 'setup: a small forest' '
 	git checkout -b topic &&
 	test_commit topic-work &&
 	git checkout main &&
-	git strands new --id s --target main --branch feature \
+	git strands new s --id s --target main --branch feature \
 		--message "opening note" &&
-	git strands branch add topic --strand s
+	git strands branch add s topic
 '
 
 test_expect_success 'materialize writes a deterministic strand-commit' '
@@ -71,7 +71,7 @@ test_expect_success 'materialize --tag also writes a tag at the handle' '
 '
 
 test_expect_success 'materialize fails on an inconsistent forest' '
-	git strands new --id incons --target main --branch feature >/dev/null &&
+	git strands new incons --id incons --target main --branch feature >/dev/null &&
 	git update-ref refs/strands/incons/heads/orphan "$(git rev-parse feature)" &&
 	test_must_fail git strands materialize incons 2>err &&
 	test_grep "fragment" err
@@ -89,7 +89,7 @@ test_expect_success 'archive writes a meta-branch record with a bundle' '
 '
 
 test_expect_success 'archive --no-bundle omits the bundle' '
-	git strands new --id nb --target main --branch feature >/dev/null &&
+	git strands new nb --id nb --target main --branch feature >/dev/null &&
 	git strands archive nb --no-bundle &&
 	git ls-tree -r --name-only "refs/meta/strands^{tree}" >arch &&
 	grep "for/main/nb/strand.toml" arch &&
@@ -105,7 +105,7 @@ test_expect_success 'the archived bundle reconstructs a branch after deletion' '
 '
 
 test_expect_success 'archive --delete-forest refuses an unmerged, non-abandoned strand' '
-	git strands new --id live --target main --branch feature >/dev/null &&
+	git strands new live --id live --target main --branch feature >/dev/null &&
 	test_must_fail git strands archive live --delete-forest 2>err &&
 	test_grep "abandoned" err &&
 	git rev-parse --verify refs/strands/live/heads/feature

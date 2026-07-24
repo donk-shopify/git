@@ -18,10 +18,10 @@ test_expect_success 'setup: two strands' '
 	git checkout -b release &&
 	test_commit rel &&
 	git checkout main &&
-	git strands new --id alpha --target main --branch feature \
+	git strands new alpha --id alpha --target main --branch feature \
 		--message "kickoff" &&
-	git strands branch add topic --parent feature --strand alpha &&
-	git strands new --id beta --target release --branch release \
+	git strands branch add alpha topic --parent feature &&
+	git strands new beta --id beta --target release --branch release \
 		--message "hello beta"
 '
 
@@ -90,7 +90,7 @@ test_expect_success 'status --unread tracks a local-only read marker' '
 	test_grep "1" u1 &&
 	git strands status beta --unread >u2 &&
 	test_grep "0" u2 &&
-	git strands talk say --strand beta -m "another note" >/dev/null &&
+	git strands talk say beta -m "another note" >/dev/null &&
 	git strands status beta --unread >u3 &&
 	test_grep "1" u3 &&
 	git rev-parse --verify refs/strands-read/beta
@@ -104,7 +104,7 @@ test_expect_success 'status --drift detects intent drift' '
 	printf "two\n" >spec.md &&
 	git commit -q -am change &&
 	git checkout main &&
-	git strands new --id d --target main --branch drifter --intent spec.md &&
+	git strands new d --id d --target main --branch drifter --intent spec.md &&
 	test_expect_code 1 git strands status d --drift --check
 '
 

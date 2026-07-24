@@ -25,9 +25,9 @@ test_expect_success 'setup: a forest that edits one intent path' '
 	git commit -q -am topic-edit &&
 
 	git checkout -q main &&
-	git strands new --id s --target main --branch feature \
+	git strands new s --id s --target main --branch feature \
 		--intent docs/intent.md &&
-	git strands branch add topic --strand s
+	git strands branch add s topic
 '
 
 test_expect_success 'snapshot takes the newest touching branch copy' '
@@ -53,9 +53,9 @@ test_expect_success 'replay surfaces a genuine conflict' '
 	printf "L1\nRIGHT\nL3\n" >docs/intent.md &&
 	git commit -q -am right-edit &&
 	git checkout -q main &&
-	git strands new --id c --target main --branch left \
+	git strands new c --id c --target main --branch left \
 		--intent docs/intent.md &&
-	git strands branch add right --strand c &&
+	git strands branch add c right &&
 	test_expect_code 1 git strands intent synthesize c \
 		--method replay --path docs/intent.md 2>err &&
 	test_grep "conflict" err
@@ -63,9 +63,9 @@ test_expect_success 'replay surfaces a genuine conflict' '
 
 test_expect_success 'default method is snapshot for a linear chain' '
 	# topic depends on feature: rebuild a linear strand
-	git strands new --id lin --target main --branch feature \
+	git strands new lin --id lin --target main --branch feature \
 		--intent docs/intent.md &&
-	git strands branch add topic --parent feature --strand lin &&
+	git strands branch add lin topic --parent feature &&
 	git strands intent synthesize lin --path docs/intent.md >out &&
 	printf "L1\nL2\nT3\n" >expect &&
 	test_cmp expect out
@@ -86,20 +86,20 @@ test_expect_success '--write stores into the meta intents/' '
 '
 
 test_expect_success 'show prints a stored intent; list reports status' '
-	git strands intent show docs/intent.md --strand s >shown &&
+	git strands intent show s docs/intent.md >shown &&
 	test_cmp expect shown &&
-	git strands intent list --strand s >list &&
+	git strands intent list s >list &&
 	test_grep "stored.*docs/intent.md" list
 '
 
 test_expect_success 'check succeeds when fresh and fails on divergence' '
-	git strands intent check --strand s --method replay &&
+	git strands intent check s --method replay &&
 	git checkout -q feature &&
 	printf "F1x\nL2\nL3\n" >docs/intent.md &&
 	git commit -q -am feature-edit-2 &&
 	git checkout -q main &&
 	git update-ref refs/strands/s/heads/feature "$(git rev-parse feature)" &&
-	test_expect_code 1 git strands intent check --strand s --method replay
+	test_expect_code 1 git strands intent check s --method replay
 '
 
 test_expect_success 'unknown method and missing path fail' '
