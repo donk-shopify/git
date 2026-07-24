@@ -24,7 +24,9 @@
 #include "strbuf.h"
 #include "string-list.h"
 #include "transport.h"
+#include "tree.h"
 #include "tree-walk.h"
+#include "pathspec.h"
 #include "xdiff-interface.h"
 
 static const char * const strands_usage[] = {
@@ -40,7 +42,9 @@ static const char * const strands_usage[] = {
 	N_("(EXPERIMENTAL!) git strands push [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands fetch [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]"),
 	N_("(EXPERIMENTAL!) git strands talk (say|log|mbox|thread) [<args>] [--strand <id>]"),
-	N_("(EXPERIMENTAL!) git strands show [<id>] [--strand <id>]"),
+	N_("(EXPERIMENTAL!) git strands list [--target <branch>] [--mine] [--status <state>] [--archived] [--format <fmt>]"),
+	N_("(EXPERIMENTAL!) git strands show [<id>] [--tree] [--branches] [--conversation] [--intents]"),
+	N_("(EXPERIMENTAL!) git strands status [<id>] [--drift] [--branches] [--unread] [--check]"),
 	NULL
 };
 
@@ -2131,34 +2135,478 @@ static int subcmd_intent(int argc, const char **argv, const char *prefix,
 	return fn(argc, argv, prefix, repo);
 }
 
+/* Author email of a commit, into `out`; empty if unavailable. */
+static void commit_author_email(struct repository *repo,
+				const struct object_id *oid, struct strbuf *out)
+{
+	struct commit *c = lookup_commit(repo, oid);
+	const char *buf, *author, *lt, *gt;
+	size_t len;
+
+	if (!c || repo_parse_commit(repo, c))
+		return;
+	buf = repo_get_commit_buffer(repo, c, NULL);
+	author = find_commit_header(buf, "committer", &len);
+	if (author) {
+		lt = memchr(author, '<', len);
+		gt = lt ? memchr(lt, '>', len - (lt - author)) : NULL;
+		if (lt && gt)
+			strbuf_add(out, lt + 1, gt - lt - 1);
+	}
+	repo_unuse_commit_buffer(repo, c, buf);
+}
+
+/* The current user's email, from the committer ident. */
+static void my_email(struct repository *repo, struct strbuf *out)
+{
+	const char *ident, *lt, *gt;
+	char *cfg = NULL;
+
+	if (!repo_config_get_string(repo, "user.email", &cfg) && cfg && *cfg) {
+		strbuf_addstr(out, cfg);
+		free(cfg);
+		return;
+	}
+	free(cfg);
+	ident = git_committer_info(IDENT_STRICT | IDENT_NO_DATE);
+	lt = strchr(ident, '<');
+	gt = lt ? strchr(lt, '>') : NULL;
+	if (lt && gt)
+		strbuf_add(out, lt + 1, gt - lt - 1);
+}
+
+/* 1 if a branch tip in the strand was authored by the current user. */
+static int strand_is_mine(struct repository *repo, const struct strand *s)
+{
+	struct strbuf myemail = STRBUF_INIT;
+	int mine = 0;
+	size_t i;
+
+	my_email(repo, &myemail);
+	if (!myemail.len) {
+		strbuf_release(&myemail);
+		return 0;
+	}
+	for (i = 0; i < s->branches_nr && !mine; i++) {
+		struct strbuf e = STRBUF_INIT;
+		commit_author_email(repo, &s->branches[i].oid, &e);
+		if (!strcmp(e.buf, myemail.buf))
+			mine = 1;
+		strbuf_release(&e);
+	}
+	strbuf_release(&myemail);
+	return mine;
+}
+
+static void json_add_escaped(struct strbuf *out, const char *s)
+{
+	for (; *s; s++) {
+		if (*s == '"' || *s == '\\')
+			strbuf_addch(out, '\\');
+		strbuf_addch(out, *s);
+	}
+}
+
+enum strand_format { FMT_TABLE, FMT_ONELINE, FMT_JSON };
+
+struct archived_cb {
+	struct repository *repo;
+	const char *target;
+	const char *status;
+	enum strand_format fmt;
+	int *first;
+};
+
+static int archived_entry(const struct object_id *oid, struct strbuf *base,
+			  const char *pathname, unsigned int mode, void *data)
+{
+	struct archived_cb *cb = data;
+	struct strbuf full = STRBUF_INIT, status = STRBUF_INIT;
+	const char *rest, *slash;
+	char *tgt, *sid;
+	enum object_type type;
+	unsigned long size;
+	void *buf;
+
+	if (S_ISDIR(mode))
+		return READ_TREE_RECURSIVE;
+	strbuf_addbuf(&full, base);
+	strbuf_addstr(&full, pathname);
+	if (!ends_with(full.buf, "/STATUS") ||
+	    !skip_prefix(full.buf, "for/", &rest)) {
+		strbuf_release(&full);
+		return 0;
+	}
+	/* rest = "<target>/<id>/STATUS" */
+	strbuf_setlen(&full, full.len - strlen("/STATUS"));
+	rest = full.buf + strlen("for/");
+	slash = strrchr(rest, '/');
+	if (!slash) {
+		strbuf_release(&full);
+		return 0;
+	}
+	sid = xstrdup(slash + 1);
+	tgt = xstrndup(rest, slash - rest);
+
+	buf = odb_read_object(cb->repo->objects, oid, &type, &size);
+	if (buf)
+		strbuf_add(&status, buf, size);
+	free(buf);
+	strbuf_trim(&status);
+
+	if ((cb->target && strcmp(tgt, cb->target)) ||
+	    (cb->status && strcmp(status.buf, cb->status)))
+		goto out;
+
+	switch (cb->fmt) {
+	case FMT_ONELINE:
+		printf("%s -> %s (archived: %s)\n", sid, tgt, status.buf);
+		break;
+	case FMT_JSON:
+		printf("%s  { \"id\": \"%s\", \"target\": \"%s\", "
+		       "\"status\": \"%s\", \"archived\": true }",
+		       *cb->first ? "" : ",\n", sid, tgt, status.buf);
+		break;
+	default:
+		printf("%-20s %-16s %s (archived)\n", sid, tgt, status.buf);
+	}
+	*cb->first = 0;
+out:
+	free(sid);
+	free(tgt);
+	strbuf_release(&full);
+	strbuf_release(&status);
+	return 0;
+}
+
+static void list_archived(struct repository *repo, const char *target,
+			  const char *status, enum strand_format fmt, int *first)
+{
+	struct object_id oid;
+	struct commit *c;
+	struct archived_cb cb = { repo, target, status, fmt, first };
+	struct pathspec ps;
+
+	if (!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+				     "refs/meta/strands", RESOLVE_REF_READING,
+				     &oid, NULL))
+		return;
+	c = lookup_commit(repo, &oid);
+	if (!c || repo_parse_commit(repo, c))
+		return;
+	memset(&ps, 0, sizeof(ps));
+	read_tree(repo, repo_get_commit_tree(repo, c), &ps, archived_entry, &cb);
+}
+
+static enum strand_format parse_format(const char *f)
+{
+	if (!f || !strcmp(f, "table"))
+		return FMT_TABLE;
+	if (!strcmp(f, "oneline"))
+		return FMT_ONELINE;
+	if (!strcmp(f, "json"))
+		return FMT_JSON;
+	die(_("unknown format '%s'"), f);
+}
+
+static int subcmd_list(int argc, const char **argv, const char *prefix,
+		       struct repository *repo)
+{
+	const char *opt_target = NULL, *opt_status = NULL, *opt_format = NULL;
+	int mine = 0, archived = 0;
+	struct option options[] = {
+		OPT_STRING(0, "target", &opt_target, N_("branch"),
+			   N_("only strands that merge to this target")),
+		OPT_STRING(0, "status", &opt_status, N_("state"),
+			   N_("only strands in this lifecycle state")),
+		OPT_STRING(0, "format", &opt_format, N_("fmt"),
+			   N_("oneline, table, or json")),
+		OPT_BOOL(0, "mine", &mine,
+			 N_("only strands the caller branched in")),
+		OPT_BOOL(0, "archived", &archived,
+			 N_("include archived strands")),
+		OPT_END()
+	};
+	struct string_list ids = STRING_LIST_INIT_DUP;
+	enum strand_format fmt;
+	int first = 1;
+	size_t i;
+
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+	fmt = parse_format(opt_format);
+	strand_list_ids(repo, &ids);
+
+	if (fmt == FMT_JSON)
+		printf("[\n");
+
+	for (i = 0; i < ids.nr; i++) {
+		struct strand s = STRAND_INIT;
+		const char *tgt;
+		if (strand_load(repo, ids.items[i].string, &s))
+			continue;
+		tgt = s.target ? s.target : "";
+		if ((opt_target && strcmp(tgt, opt_target)) ||
+		    (opt_status && strcmp(opt_status, "active")) ||
+		    (mine && !strand_is_mine(repo, &s))) {
+			strand_release(&s);
+			continue;
+		}
+		switch (fmt) {
+		case FMT_ONELINE:
+			printf("%s -> %s (%"PRIuMAX" branches)\n", s.id, tgt,
+			       (uintmax_t)s.branches_nr);
+			break;
+		case FMT_JSON: {
+			struct strbuf j = STRBUF_INIT;
+			strbuf_addstr(&j, first ? "" : ",\n");
+			strbuf_addstr(&j, "  { \"id\": \"");
+			json_add_escaped(&j, s.id);
+			strbuf_addstr(&j, "\", \"target\": \"");
+			json_add_escaped(&j, tgt);
+			strbuf_addf(&j, "\", \"branches\": %"PRIuMAX", "
+				    "\"status\": \"active\" }",
+				    (uintmax_t)s.branches_nr);
+			fputs(j.buf, stdout);
+			strbuf_release(&j);
+			break;
+		}
+		default:
+			printf("%-20s %-16s active  %"PRIuMAX"\n", s.id, tgt,
+			       (uintmax_t)s.branches_nr);
+		}
+		first = 0;
+		strand_release(&s);
+	}
+
+	if (archived)
+		list_archived(repo, opt_target, opt_status, fmt, &first);
+
+	if (fmt == FMT_JSON)
+		printf("\n]\n");
+
+	string_list_clear(&ids, 0);
+	return 0;
+}
+
 static int subcmd_show(int argc, const char **argv, const char *prefix,
 		       struct repository *repo)
 {
 	const char *opt_strand = NULL;
+	int tree = 0, branches = 0, conversation = 0, intents = 0;
 	struct option options[] = {
 		OPT_STRING(0, "strand", &opt_strand, N_("id"),
 			   N_("strand to act on")),
+		OPT_BOOL(0, "tree", &tree, N_("show the branch topology")),
+		OPT_BOOL(0, "branches", &branches,
+			 N_("show per-branch merge state")),
+		OPT_BOOL(0, "conversation", &conversation,
+			 N_("summarise the conversation")),
+		OPT_BOOL(0, "intents", &intents, N_("list stored intents")),
 		OPT_END()
 	};
 	const char *positional;
 	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct object_id target_tip;
+	int have_target;
 	char *id;
+	size_t i;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
 	positional = argc ? argv[0] : NULL;
 
 	id = resolve_strand(repo, positional, opt_strand);
-	if (strand_load(repo, id, &s))
-		die(_("unable to load strand '%s'"), id);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+	fill_branch_parents(&s, &meta);
+	have_target = s.target && branch_tip(repo, s.target, &target_tip);
 
 	printf("strand %s\n", s.id);
 	if (s.target)
 		printf("target %s\n", s.target);
 	printf("branches %"PRIuMAX"\n", (uintmax_t)s.branches_nr);
 
+	if (tree) {
+		printf("topology:\n");
+		for (i = 0; i < s.branches_nr; i++)
+			printf("  %s%s%s\n", s.branches[i].name,
+			       s.branches[i].parent ? " <- " : "",
+			       s.branches[i].parent ? s.branches[i].parent : "");
+	}
+	if (branches) {
+		printf("branch state:\n");
+		for (i = 0; i < s.branches_nr; i++) {
+			int merged = have_target &&
+				strand_branch_merged(repo, &s.branches[i].oid,
+						     &target_tip);
+			printf("  %-20s %s\n", s.branches[i].name,
+			       merged ? "merged" : "unmerged");
+		}
+	}
+	if (conversation) {
+		struct strand_messages msgs = STRAND_MESSAGES_INIT;
+		strand_messages_collect(&meta, &msgs);
+		strand_messages_thread_sort(&msgs);
+		printf("conversation (%"PRIuMAX" messages):\n",
+		       (uintmax_t)msgs.nr);
+		for (i = 0; i < msgs.nr; i++)
+			printf("  %s\n", msgs.items[i].subject ?
+			       msgs.items[i].subject : "(no subject)");
+		strand_messages_release(&msgs);
+	}
+	if (intents) {
+		printf("intents:\n");
+		for (i = 0; i < meta.intents.nr; i++)
+			printf("  %s\n", meta.intents.items[i].string);
+	}
+
+	strand_meta_release(&meta);
 	strand_release(&s);
 	free(id);
 	return 0;
+}
+
+/* Count conversation messages present now but not in `marker`. */
+static size_t unread_count(struct repository *repo, const struct strand *s,
+			   const struct strand_meta *meta, int have_marker,
+			   const struct object_id *marker)
+{
+	struct strand_messages cur = STRAND_MESSAGES_INIT;
+	size_t unread, i;
+
+	strand_messages_collect(meta, &cur);
+	if (!have_marker) {
+		unread = cur.nr;
+		strand_messages_release(&cur);
+		return unread;
+	}
+
+	{
+		struct strand tmp = *s;
+		struct strand_meta mm = STRAND_META_INIT;
+		struct strand_messages old = STRAND_MESSAGES_INIT;
+		struct string_list seen = STRING_LIST_INIT_DUP;
+		tmp.meta_oid = *marker;
+		tmp.have_meta = 1;
+		if (!strand_meta_load(repo, &tmp, &mm))
+			strand_messages_collect(&mm, &old);
+		for (i = 0; i < old.nr; i++)
+			if (old.items[i].msgid)
+				string_list_insert(&seen, old.items[i].msgid);
+		unread = 0;
+		for (i = 0; i < cur.nr; i++)
+			if (cur.items[i].msgid &&
+			    !string_list_has_string(&seen, cur.items[i].msgid))
+				unread++;
+		string_list_clear(&seen, 0);
+		strand_messages_release(&old);
+		strand_meta_release(&mm);
+	}
+	strand_messages_release(&cur);
+	return unread;
+}
+
+static int subcmd_status(int argc, const char **argv, const char *prefix,
+			 struct repository *repo)
+{
+	const char *opt_strand = NULL;
+	int drift = 0, branches = 0, unread = 0, check = 0;
+	struct option options[] = {
+		OPT_STRING(0, "strand", &opt_strand, N_("id"),
+			   N_("strand to act on")),
+		OPT_BOOL(0, "drift", &drift, N_("report intent drift")),
+		OPT_BOOL(0, "branches", &branches,
+			 N_("report per-branch merge state")),
+		OPT_BOOL(0, "unread", &unread,
+			 N_("report unread conversation messages")),
+		OPT_BOOL(0, "check", &check,
+			 N_("exit non-zero when the strand is unhealthy")),
+		OPT_END()
+	};
+	struct strand s = STRAND_INIT;
+	struct strand_meta meta = STRAND_META_INIT;
+	struct object_id target_tip;
+	int have_target, unhealthy = 0;
+	char *id;
+	size_t i;
+
+	(void)branches;
+	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
+
+	id = resolve_strand(repo, argc ? argv[0] : NULL, opt_strand);
+	load_strand_or_die(repo, id, &s);
+	load_meta_or_die(repo, &s, &meta);
+	fill_branch_parents(&s, &meta);
+	have_target = s.target && branch_tip(repo, s.target, &target_tip);
+
+	printf("branches:\n");
+	for (i = 0; i < s.branches_nr; i++) {
+		int merged = have_target &&
+			strand_branch_merged(repo, &s.branches[i].oid,
+					     &target_tip);
+		if (!merged)
+			unhealthy = 1;
+		printf("  %-20s %s\n", s.branches[i].name,
+		       merged ? "merged" : "unmerged");
+	}
+
+	if (unread) {
+		struct strbuf mref = STRBUF_INIT;
+		struct object_id marker;
+		int have_marker;
+		size_t n;
+		strbuf_addf(&mref, "refs/strands-read/%s", id);
+		have_marker = !!refs_resolve_ref_unsafe(get_main_ref_store(repo),
+							mref.buf,
+							RESOLVE_REF_READING,
+							&marker, NULL);
+		n = unread_count(repo, &s, &meta, have_marker, &marker);
+		printf("unread %"PRIuMAX"\n", (uintmax_t)n);
+		if (s.have_meta)
+			refs_update_ref(get_main_ref_store(repo),
+					"strands: status --unread", mref.buf,
+					&s.meta_oid,
+					have_marker ? &marker : NULL, 0,
+					UPDATE_REFS_DIE_ON_ERR);
+		strbuf_release(&mref);
+	}
+
+	if (drift) {
+		struct string_list paths = STRING_LIST_INIT_DUP;
+		size_t *order = xcalloc(s.branches_nr ? s.branches_nr : 1,
+					sizeof(*order));
+		size_t n = 0;
+		struct object_id onto;
+		topo_order(&s, order, &n);
+		select_intent_paths(&meta, NULL, 0, &paths);
+		if (have_target)
+			oidcpy(&onto, &target_tip);
+		for (i = 0; i < paths.nr; i++) {
+			const char *path = paths.items[i].string;
+			enum synth_method method = resolve_method(repo, &s, path,
+								  NULL, &onto,
+								  order, n);
+			struct strbuf content = STRBUF_INIT, mp = STRBUF_INIT;
+			const char *stored;
+			synthesize_one(repo, &s, &meta, path, method, &onto,
+				       order, n, &content);
+			strbuf_addf(&mp, "intents/%s", path);
+			stored = strand_meta_get_path(&meta, mp.buf);
+			if (!stored || strcmp(stored, content.buf)) {
+				printf("drift %s\n", path);
+				unhealthy = 1;
+			}
+			strbuf_release(&content);
+			strbuf_release(&mp);
+		}
+		string_list_clear(&paths, 0);
+		free(order);
+	}
+
+	strand_meta_release(&meta);
+	strand_release(&s);
+	free(id);
+	return check ? (unhealthy ? 1 : 0) : 0;
 }
 
 int cmd_strands(int argc, const char **argv, const char *prefix,
@@ -2176,7 +2624,9 @@ int cmd_strands(int argc, const char **argv, const char *prefix,
 		OPT_SUBCOMMAND("archive", &fn, subcmd_archive),
 		OPT_SUBCOMMAND("intent", &fn, subcmd_intent),
 		OPT_SUBCOMMAND("talk", &fn, subcmd_talk),
+		OPT_SUBCOMMAND("list", &fn, subcmd_list),
 		OPT_SUBCOMMAND("show", &fn, subcmd_show),
+		OPT_SUBCOMMAND("status", &fn, subcmd_status),
 		OPT_END()
 	};
 

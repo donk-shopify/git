@@ -21,7 +21,9 @@ SYNOPSIS
 (EXPERIMENTAL!) 'git strands push' [<branch>...] [--all] [--strand <id>] [--remote <name>] [--set-upstream] [--dry-run]
 (EXPERIMENTAL!) 'git strands fetch' [<id>] [--all] [--target <branch>] [--remote <name>] [--prune] [--checkout <branch>] [--dry-run]
 (EXPERIMENTAL!) 'git strands talk' (say|log|mbox|thread) [<args>] [--strand <id>]
-(EXPERIMENTAL!) 'git strands show' [<id>] [--strand <id>]
+(EXPERIMENTAL!) 'git strands list' [--target <branch>] [--mine] [--status <state>] [--archived] [--format <fmt>]
+(EXPERIMENTAL!) 'git strands show' [<id>] [--tree] [--branches] [--conversation] [--intents]
+(EXPERIMENTAL!) 'git strands status' [<id>] [--drift] [--branches] [--unread] [--check]
 
 DESCRIPTION
 -----------
@@ -104,6 +106,20 @@ intent list::
 intent check [--path <p>] [--method <m>]::
 	Re-synthesise and exit non-zero when the result differs from the stored
 	intent.
+
+list::
+	Enumerate strands. `--target`/`--mine`/`--status`/`--archived` filter and
+	`--format` is `oneline`, `table` (default), or `json`. Read-only.
+
+show [<id>]::
+	Print a strand's target, topology (`--tree`), per-branch merge state
+	(`--branches`), conversation summary (`--conversation`), and stored
+	intents (`--intents`). Read-only.
+
+status [<id>]::
+	Report strand health: merged branches, unread messages (`--unread`,
+	against a local-only read marker), and intent drift (`--drift`). With
+	`--check`, exits non-zero when unhealthy, for a CI gate.
 
 push [<branch>...]::
 	Publish the caller's `heads/<branch>` mirror(s) to the remote (default
