@@ -163,7 +163,8 @@ talk say <strand-id> [--message <md> | --file <path>]::
 	`cat msg.mime | git strands say <id>`) supplies a complete, opaque
 	message that is not parsed or validated; `git strands` derives the
 	`Message-ID` and prepends it, storing every client header (in particular
-	any `X-Strand-*` header) verbatim.
+	any `X-Strand-*` header) verbatim. `git strands say` is a top-level alias
+	for `git strands talk say`.
 
 talk log <strand-id> [--oneline]::
 	Render the conversation in threaded order.

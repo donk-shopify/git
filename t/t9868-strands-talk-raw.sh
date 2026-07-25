@@ -95,6 +95,23 @@ test_expect_success 'a raw reply threads from its own In-Reply-To header' '
 	test_grep "re: a raw verdict" thread.out
 '
 
+test_expect_success 'git strands say is a top-level alias for talk say' '
+	git strands new a --id a --target main --branch main >/dev/null &&
+	printf "From: X <x@example.com>\nSubject: via alias\n\nhi\n" >a.mime &&
+	git strands say a --file a.mime >/dev/null &&
+	git strands say a <a.mime >/dev/null &&
+	git strands talk mbox a >mbox.a &&
+	test_grep "^Subject: via alias" mbox.a &&
+	git ls-tree -r --name-only refs/strands/a/meta^{tree} >tree.a &&
+	test $(grep -c "^conversation/" tree.a) = 1
+'
+
+test_expect_success 'the say alias also drives the composed --message path' '
+	git strands say s -m "composed via alias" >/dev/null &&
+	git strands talk mbox s >mbox &&
+	test_grep "composed via alias" mbox
+'
+
 test_expect_success 'raw and composed input are mutually exclusive' '
 	test_must_fail git strands talk say s -m x --file msg.mime 2>err &&
 	test_grep "only one of" err
