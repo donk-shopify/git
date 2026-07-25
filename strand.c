@@ -688,6 +688,7 @@ void strand_messages_release(struct strand_messages *msgs)
 		free(m->references);
 		free(m->about);
 		free(m->body);
+		free(m->raw);
 	}
 	free(msgs->items);
 	msgs->items = NULL;
@@ -741,6 +742,7 @@ static void parse_message(const char *path, const char *text,
 	}
 
 	out->body = xstrdup(body_split ? body_split + 2 : "");
+	out->raw = xstrdup(text);
 	if (out->date) {
 		timestamp_t ts;
 		int tz;
@@ -939,6 +941,32 @@ void strand_message_format(struct repository *repo, const char *strand_id,
 	strbuf_release(&hashed);
 }
 
+void strand_message_ingest(struct repository *repo, const char *strand_id,
+			   const char *raw, size_t raw_len,
+			   struct strbuf *out_blob, struct strbuf *out_msgid,
+			   struct strbuf *out_path)
+{
+	struct object_id oid;
+	const char *hex;
+
+	/*
+	 * The message is opaque: hash the raw bytes as supplied, so identical
+	 * input yields an identical id and path (idempotence).
+	 */
+	hash_object_file(repo->hash_algo, raw, raw_len, OBJ_BLOB, &oid);
+	hex = oid_to_hex(&oid);
+
+	strbuf_reset(out_msgid);
+	strbuf_addf(out_msgid, "<%s@strand-%s>", hex, strand_id);
+	strbuf_reset(out_path);
+	strbuf_addf(out_path, "conversation/%.2s/%s", hex, hex + 2);
+
+	/* Prepend the one header git strands owns; keep the rest verbatim. */
+	strbuf_reset(out_blob);
+	strbuf_addf(out_blob, "Message-ID: %s\n", out_msgid->buf);
+	strbuf_add(out_blob, raw, raw_len);
+}
+
 /* Append `body` to `out`, quoting every >*From line with one extra '>'. */
 static void mbox_quote_body(struct strbuf *out, const char *body)
 {
@@ -967,6 +995,10 @@ void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out)
 		const struct strand_message *m = &msgs->items[i];
 		const char *email = m->from ? m->from : "strand";
 		char *email_owned = NULL;
+		const char *raw = m->raw ? m->raw : "";
+		const char *split = strstr(raw, "\n\n");
+		size_t hdr_len = split ? (size_t)(split - raw + 1) : strlen(raw);
+		const char *body = split ? split + 2 : "";
 
 		if (m->from) {
 			const char *lt = strchr(m->from, '<');
@@ -977,24 +1009,16 @@ void strand_mbox_write(const struct strand_messages *msgs, struct strbuf *out)
 			}
 		}
 
+		/*
+		 * Emit the stored header block verbatim so every client-written
+		 * header (any X-Strand-*) round-trips, then the mboxrd-quoted
+		 * body.  Only the `From ` envelope delimiter is synthesised.
+		 */
 		strbuf_addf(out, "From %s %s\n", email,
 			    show_date(m->timestamp, 0, DATE_MODE(NORMAL)));
-		strbuf_addf(out, "From: %s\n", m->from ? m->from : "");
-		strbuf_addf(out, "Date: %s\n", m->date ? m->date : "");
-		if (m->subject)
-			strbuf_addf(out, "Subject: %s\n", m->subject);
-		if (m->msgid)
-			strbuf_addf(out, "Message-ID: %s\n", m->msgid);
-		if (m->in_reply_to)
-			strbuf_addf(out, "In-Reply-To: %s\n", m->in_reply_to);
-		if (m->references)
-			strbuf_addf(out, "References: %s\n", m->references);
-		if (m->about)
-			strbuf_addf(out, "X-Strand-About: %s\n", m->about);
-		strbuf_addstr(out,
-			      "Content-Type: text/markdown; charset=utf-8\n");
+		strbuf_add(out, raw, hdr_len);
 		strbuf_addch(out, '\n');
-		mbox_quote_body(out, m->body);
+		mbox_quote_body(out, body);
 		strbuf_addch(out, '\n');
 		free(email_owned);
 	}

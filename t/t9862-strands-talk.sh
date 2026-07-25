@@ -13,9 +13,9 @@ test_expect_success 'setup: an empty strand' '
 	git strands new s --id s --target main --branch main >/dev/null
 '
 
-test_expect_success 'say requires a message or a file' '
-	test_must_fail git strands talk say s 2>err &&
-	test_grep "message\|--file" err
+test_expect_success 'say requires some input' '
+	test_must_fail git strands talk say s </dev/null 2>err &&
+	test_grep "empty\|message\|--file" err
 '
 
 test_expect_success 'say adds exactly one conversation blob and prints its id' '
@@ -83,8 +83,8 @@ test_expect_success 'thread prints a subtree and rejects an unknown id' '
 '
 
 test_expect_success 'mbox quotes >*From lines and is byte-stable and reverse-decodable' '
-	printf "top matter\nFrom here\n>From there\n>>From yonder\n" >body.md &&
-	git strands talk say s -F body.md >/dev/null &&
+	body="$(printf "top matter\nFrom here\n>From there\n>>From yonder")" &&
+	git strands talk say s -m "$body" >/dev/null &&
 	git strands talk mbox s >mbox1 &&
 	git strands talk mbox s >mbox2 &&
 	test_cmp mbox1 mbox2 &&

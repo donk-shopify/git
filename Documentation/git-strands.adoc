@@ -154,9 +154,16 @@ fetch [<strand-id>]::
 	a branch out; `--dry-run` prints the refspecs.
 
 talk say <strand-id> [--message <md> | --file <path>]::
-	Append one immutable message to the conversation. `--in-reply-to`
-	threads it; `--about` records the branch, commit, or `path:line` it
-	concerns; `--subject` defaults to the first body line.
+	Append one immutable message to the conversation. There are two input
+	forms. In the *composed* form, `--message` supplies a Markdown body and
+	`git strands` synthesises the header block: `--in-reply-to` threads it,
+	`--about` records the branch, commit, or `path:line` it concerns, and
+	`--subject` defaults to the first body line. In the *raw* form,
+	`--file <path>` (`-` for stdin, or a piped stdin such as
+	`cat msg.mime | git strands say <id>`) supplies a complete, opaque
+	message that is not parsed or validated; `git strands` derives the
+	`Message-ID` and prepends it, storing every client header (in particular
+	any `X-Strand-*` header) verbatim.
 
 talk log <strand-id> [--oneline]::
 	Render the conversation in threaded order.

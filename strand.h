@@ -225,6 +225,7 @@ struct strand_message {
 	char *references;
 	char *about;
 	char *body;
+	char *raw;		/* the full stored blob, preserved verbatim */
 	int depth;		/* thread depth, filled by thread_sort */
 };
 
@@ -262,6 +263,18 @@ void strand_message_format(struct repository *repo, const char *strand_id,
 			   const char *references, const char *about,
 			   const char *body, struct strbuf *out_blob,
 			   struct strbuf *out_msgid, struct strbuf *out_path);
+
+/*
+ * Ingest a complete, opaque message (`raw`/`raw_len`, assumed to be valid MIME)
+ * without parsing it: derive its Message-ID and conversation/<xx>/<rest> fanout
+ * path from a content hash of the bytes, and build the stored blob by prepending
+ * the derived `Message-ID` header to the raw bytes.  Everything the client wrote
+ * is preserved verbatim.
+ */
+void strand_message_ingest(struct repository *repo, const char *strand_id,
+			   const char *raw, size_t raw_len,
+			   struct strbuf *out_blob, struct strbuf *out_msgid,
+			   struct strbuf *out_path);
 
 /*
  * Project `msgs` (which the caller has thread-sorted) into a byte-stable,

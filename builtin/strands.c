@@ -830,7 +830,8 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 	struct strbuf blob = STRBUF_INIT, msgid = STRBUF_INIT, path = STRBUF_INIT;
 	struct strbuf ref = STRBUF_INIT;
 	char *from = NULL, *date = NULL, *references = NULL, *id = NULL;
-	const char *body;
+	const char *body = NULL;
+	int raw = 0;
 	struct object_id new_meta;
 
 	argc = parse_options(argc, argv, prefix, options, strands_usage, 0);
@@ -838,46 +839,74 @@ static int talk_say(int argc, const char **argv, const char *prefix,
 		die(_("git strands talk say requires <strand-id>"));
 	if (opt_message && opt_file)
 		die(_("use only one of --message or --file"));
-	if (!opt_message && !opt_file)
-		die(_("provide --message or --file"));
 
-	if (opt_file) {
-		if (strbuf_read_file(&bodybuf, opt_file, 0) < 0)
-			die_errno(_("unable to read '%s'"), opt_file);
-		body = bodybuf.buf;
-	} else {
+	/*
+	 * Composed form: --message is a Markdown body and git strands
+	 * synthesises the header block.  Raw form: --file (or `-`) or a piped
+	 * stdin supplies a complete, opaque message stored verbatim with a
+	 * derived Message-ID prepended.
+	 */
+	if (opt_message) {
 		body = opt_message;
+	} else if (opt_file) {
+		if (!strcmp(opt_file, "-")) {
+			if (strbuf_read(&bodybuf, 0, 0) < 0)
+				die_errno(_("unable to read stdin"));
+		} else if (strbuf_read_file(&bodybuf, opt_file, 0) < 0) {
+			die_errno(_("unable to read '%s'"), opt_file);
+		}
+		raw = 1;
+	} else if (!isatty(0)) {
+		if (strbuf_read(&bodybuf, 0, 0) < 0)
+			die_errno(_("unable to read stdin"));
+		raw = 1;
+	} else {
+		die(_("provide --message, --file, or a piped message"));
+	}
+
+	if (raw) {
+		if (opt_in_reply_to || opt_about || opt_subject)
+			die(_("the composed options (--subject/--about/"
+			      "--in-reply-to) cannot be combined with a raw "
+			      "--file or piped message"));
+		if (!bodybuf.len)
+			die(_("empty message"));
 	}
 
 	id = require_strand(repo, argv[0]);
 	load_strand_or_die(repo, id, &s);
 	load_meta_or_die(repo, &s, &meta);
 
-	if (opt_in_reply_to) {
-		struct strand_messages msgs = STRAND_MESSAGES_INIT;
-		struct strand_message *parent;
-		strand_messages_collect(&meta, &msgs);
-		parent = strand_messages_find(&msgs, opt_in_reply_to);
-		if (!parent)
-			die(_("unknown message '%s'"), opt_in_reply_to);
-		if (parent->references)
-			references = xstrfmt("%s %s", parent->references,
-					     opt_in_reply_to);
+	if (raw) {
+		strand_message_ingest(repo, id, bodybuf.buf, bodybuf.len,
+				      &blob, &msgid, &path);
+	} else {
+		if (opt_in_reply_to) {
+			struct strand_messages msgs = STRAND_MESSAGES_INIT;
+			struct strand_message *parent;
+			strand_messages_collect(&meta, &msgs);
+			parent = strand_messages_find(&msgs, opt_in_reply_to);
+			if (!parent)
+				die(_("unknown message '%s'"), opt_in_reply_to);
+			if (parent->references)
+				references = xstrfmt("%s %s", parent->references,
+						     opt_in_reply_to);
+			else
+				references = xstrdup(opt_in_reply_to);
+			strand_messages_release(&msgs);
+		}
+
+		if (opt_subject)
+			strbuf_addstr(&subject, opt_subject);
 		else
-			references = xstrdup(opt_in_reply_to);
-		strand_messages_release(&msgs);
+			first_body_line(body, &subject);
+
+		from = author_ident();
+		date = message_date();
+		strand_message_format(repo, id, from, date, subject.buf,
+				      opt_in_reply_to, references, opt_about,
+			      body, &blob, &msgid, &path);
 	}
-
-	if (opt_subject)
-		strbuf_addstr(&subject, opt_subject);
-	else
-		first_body_line(body, &subject);
-
-	from = author_ident();
-	date = message_date();
-	strand_message_format(repo, id, from, date, subject.buf,
-			      opt_in_reply_to, references, opt_about, body,
-			      &blob, &msgid, &path);
 
 	if (!strand_meta_has_path(&meta, path.buf)) {
 		strand_meta_set_path(&meta, path.buf, blob.buf);

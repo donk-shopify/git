@@ -1130,6 +1130,7 @@ integration_tests = [
   't9865-strands-intent.sh',
   't9866-strands-inspect.sh',
   't9867-strands-invariants.sh',
+  't9868-strands-talk-raw.sh',
   't9901-git-web--browse.sh',
   't9902-completion.sh',
   't9903-bash-prompt.sh',
